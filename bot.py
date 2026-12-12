@@ -8,6 +8,7 @@ from typing import Any
 
 import yt_dlp
 from dotenv import load_dotenv
+import sentry_sdk
 from telegram import Update
 from telegram.constants import ChatType
 from telegram.ext import Application, CommandHandler, ContextTypes
@@ -22,6 +23,16 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 log = logging.getLogger("pulse-music")
+
+# Sentry is enabled when SENTRY_DSN is configured in the hosting environment.
+# Keep the DSN out of the source code and Git history.
+sentry_sdk.init(
+    dsn=os.getenv("SENTRY_DSN") or None,
+    environment=os.getenv("SENTRY_ENVIRONMENT", "production"),
+    send_default_pii=False,
+    traces_sample_rate=0.1,
+    enable_logs=True,
+)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID = os.getenv("API_ID", "").strip()
