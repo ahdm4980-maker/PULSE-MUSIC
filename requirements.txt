@@ -3,3 +3,4 @@ Telethon==1.45.0
 py-tgcalls[telethon]==3.0.1
 yt-dlp>=2025.1.15
 python-dotenv>=1.0.1
+sentry-sdk>=2.35.0
