@@ -67,9 +67,9 @@ def playback_panel(track: dict[str, Any]) -> InlineKeyboardMarkup:
         ],
         [toggle, InlineKeyboardButton("⏹ توقف", callback_data="pulse:stop")],
         [
-            InlineKeyboardButton("➖ صدا", callback_data="pulse:volume:-10"),
+            InlineKeyboardButton("➖ ۵", callback_data="pulse:volume:-5"),
             InlineKeyboardButton(f"🔊 {volume}٪", callback_data="pulse:refresh"),
-            InlineKeyboardButton("➕ صدا", callback_data="pulse:volume:10"),
+            InlineKeyboardButton("➕ ۵", callback_data="pulse:volume:5"),
         ],
         [
             InlineKeyboardButton("🐢 سرعت", callback_data="pulse:speed:-0.1"),
@@ -336,8 +336,8 @@ async def set_volume_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not match:
         return
     volume = int(normalize_digits(match.group(1)))
-    if not 0 <= volume <= 200:
-        await message.reply_text("❌ میزان صدا باید بین ۰ تا ۲۰۰ باشد.\nVolume must be between 0 and 200.")
+    # Ignore values above the supported maximum without replying.
+    if volume > 200:
         return
     if not is_group(update):
         await message.reply_text("این فرمان فقط داخل گروه قابل استفاده است.\nThis command is only available in groups.")
@@ -348,7 +348,7 @@ async def set_volume_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if track is not None:
             track["volume"] = volume
             track["muted"] = volume == 0
-            if volume:
+            if volume > 0:
                 track["last_volume"] = volume
         await message.reply_text(
             f"🔊 میزان صدا روی {volume}٪ تنظیم شد.\n"
@@ -424,9 +424,12 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
         elif action == "volume":
             delta = int(parts[2])
-            track["volume"] = max(0, min(200, int(track.get("volume", 100)) + delta))
-            track["muted"] = track["volume"] == 0
-            await voice_calls.change_volume_call(chat_id, track["volume"])
+            new_volume = max(0, min(200, int(track.get("volume", 100)) + delta))
+            await voice_calls.change_volume_call(chat_id, new_volume)
+            track["volume"] = new_volume
+            track["muted"] = new_volume == 0
+            if new_volume > 0:
+                track["last_volume"] = new_volume
         elif action == "mute":
             if track.get("muted"):
                 track["volume"] = int(track.get("last_volume", 100))
