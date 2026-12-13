@@ -21,7 +21,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 from music_queue import MusicQueueStore, QueueFullError
-from stream_diagnostics import is_startup_stream_end, stream_source_label
+from stream_diagnostics import inspect_local_media, is_startup_stream_end, stream_source_label
 from pytgcalls import PyTgCalls
 from pytgcalls import filters as pytgcalls_filters
 from pytgcalls.types import MediaStream, StreamEnded
@@ -34,8 +34,9 @@ logging.basicConfig(
 )
 log = logging.getLogger("pulse-music")
 
-# Temporarily expose FFmpeg video-conversion diagnostics from PyTgCalls.
-logging.getLogger("ffmpeg").setLevel(logging.INFO)
+# Expose media-pipeline diagnostics without enabling verbose packet-level logging.
+for _logger_name in ("ffmpeg", "pytgcalls", "ntgcalls", "av"):
+    logging.getLogger(_logger_name).setLevel(logging.INFO)
 # HTTPX INFO messages contain full Telegram API URLs, including bot credentials.
 for _logger_name in ("httpx", "httpcore", "telegram.request", "telegram.ext.ExtBot"):
     logging.getLogger(_logger_name).setLevel(logging.WARNING)
@@ -439,6 +440,26 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
             os.close(fd)
             tg_file = await telegram_bot.get_file(request["file_id"])
             await tg_file.download_to_drive(custom_path=file_path)
+            diagnostic = await asyncio.to_thread(inspect_local_media, file_path)
+            diagnostic["probe_stderr"] = str(diagnostic.get("probe_stderr") or "").replace(file_path, "[temporary-media]")
+            diagnostic["decode_stderr"] = str(diagnostic.get("decode_stderr") or "").replace(file_path, "[temporary-media]")
+            log.info(
+                "Local media probe: chat=%s size=%s format=%s duration=%s streams=%s probe_exit=%s decode_exit=%s tools_available=%s",
+                chat_id, diagnostic.get("size_bytes"), diagnostic.get("format"),
+                diagnostic.get("duration"), json.dumps(diagnostic.get("streams", []), ensure_ascii=False),
+                diagnostic.get("probe_exit"), diagnostic.get("decode_exit"), diagnostic.get("available"),
+            )
+            if diagnostic.get("probe_exit") not in (0, None) or diagnostic.get("decode_exit") not in (0, None):
+                log.error(
+                    "Local media FFmpeg diagnostic failed: chat=%s probe_exit=%s probe_error=%s decode_exit=%s decode_error=%s",
+                    chat_id, diagnostic.get("probe_exit"), diagnostic.get("probe_stderr"),
+                    diagnostic.get("decode_exit"), diagnostic.get("decode_stderr"),
+                )
+            elif diagnostic.get("probe_stderr") or diagnostic.get("decode_stderr"):
+                log.warning(
+                    "Local media FFmpeg diagnostic warnings: chat=%s probe=%s decode=%s",
+                    chat_id, diagnostic.get("probe_stderr"), diagnostic.get("decode_stderr"),
+                )
             url = file_path
             title = request.get("title") or "رسانهٔ تلگرام"
             duration = int(request.get("duration") or 0)

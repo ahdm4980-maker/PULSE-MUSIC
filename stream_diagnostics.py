@@ -1,5 +1,9 @@
 """Small, dependency-free helpers for diagnosing voice stream startup."""
 
+import json
+import os
+import shutil
+import subprocess
 from urllib.parse import urlsplit
 
 
@@ -17,3 +21,85 @@ def stream_source_label(url: str, *, local_file: bool = False) -> str:
         return urlsplit(str(url)).hostname or "resolved-media"
     except (TypeError, ValueError):
         return "resolved-media"
+
+
+def inspect_local_media(path: str, *, timeout: float = 12.0) -> dict:
+    """Probe and briefly decode a local media file without changing playback."""
+    ffprobe = shutil.which("ffprobe")
+    ffmpeg = shutil.which("ffmpeg")
+    result = {
+        "available": bool(ffprobe and ffmpeg),
+        "size_bytes": None,
+        "probe_exit": None,
+        "format": None,
+        "duration": None,
+        "streams": [],
+        "probe_stderr": "",
+        "decode_exit": None,
+        "decode_stderr": "",
+    }
+    try:
+        result["size_bytes"] = os.path.getsize(path)
+    except OSError as exc:
+        result["probe_stderr"] = f"file_stat: {type(exc).__name__}: {exc}"
+        return result
+
+    if not ffprobe:
+        result["probe_stderr"] = "ffprobe executable not found"
+        return result
+    if not ffmpeg:
+        result["probe_stderr"] = "ffmpeg executable not found"
+        return result
+
+    try:
+        probe = subprocess.run(
+            [
+                ffprobe, "-v", "error", "-show_entries",
+                "format=format_name,duration:stream=codec_type,codec_name,width,height,sample_rate,channels",
+                "-of", "json", path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        result["probe_exit"] = probe.returncode
+        result["probe_stderr"] = (probe.stderr or "")[:1200]
+        if probe.stdout:
+            try:
+                metadata = json.loads(probe.stdout)
+                media_format = metadata.get("format") or {}
+                result["format"] = media_format.get("format_name")
+                result["duration"] = media_format.get("duration")
+                result["streams"] = [
+                    {
+                        key: stream.get(key)
+                        for key in ("codec_type", "codec_name", "width", "height", "sample_rate", "channels")
+                        if stream.get(key) is not None
+                    }
+                    for stream in metadata.get("streams", [])
+                ]
+            except (TypeError, ValueError):
+                result["probe_stderr"] = (result["probe_stderr"] + " | invalid ffprobe JSON")[:1200]
+    except subprocess.TimeoutExpired:
+        result["probe_stderr"] = f"ffprobe timed out after {timeout:g}s"
+    except OSError as exc:
+        result["probe_stderr"] = f"ffprobe execution failed: {type(exc).__name__}: {exc}"
+
+    try:
+        decode = subprocess.run(
+            [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-threads", "1",
+             "-i", path, "-t", "2", "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        result["decode_exit"] = decode.returncode
+        result["decode_stderr"] = (decode.stderr or "")[:1600]
+    except subprocess.TimeoutExpired:
+        result["decode_stderr"] = f"ffmpeg decode check timed out after {timeout:g}s"
+    except OSError as exc:
+        result["decode_stderr"] = f"ffmpeg execution failed: {type(exc).__name__}: {exc}"
+
+    return result
