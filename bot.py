@@ -439,6 +439,70 @@ def normalize_digits(value: str) -> str:
     return value.translate(translation)
 
 
+async def seek_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_player_access(update, context):
+        return
+    message = update.effective_message
+    chat = update.effective_chat
+    match = re.fullmatch(
+        r"\s*(جلو|پرش\s+جلو|عقب|پرش\s+عقب|front(?:\s+jump)?|back(?:\s+jump)?)\s+([0-9۰-۹٠-٩]{1,6})\s*",
+        message.text or "",
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return
+    seconds = int(normalize_digits(match.group(2)))
+    if seconds < 1 or seconds > 86400:
+        await message.reply_text("⛔ مقدار زمان باید بین ۱ تا ۸۶۴۰۰ ثانیه باشد.")
+        return
+    if not is_group(update):
+        await message.reply_text("این دستور فقط داخل گروه قابل استفاده است.")
+        return
+    track = active_tracks.get(chat.id)
+    if not track:
+        await message.reply_text("ℹ️ در حال حاضر رسانه‌ای برای جابه‌جایی وجود ندارد.")
+        return
+    command = match.group(1).lower()
+    forward = command in ("جلو", "پرش جلو", "front", "front jump")
+    try:
+        try:
+            elapsed = float(await voice_calls.time(chat.id))
+        except Exception:
+            elapsed = 0.0
+        current = float(track.get("offset", 0)) + elapsed
+        requested = current + seconds if forward else current - seconds
+        duration = int(track.get("duration", 0))
+        target = max(0.0, requested)
+        if duration:
+            target = min(target, max(0, duration - 1))
+        actual = int(abs(target - current))
+        if actual == 0:
+            await message.reply_text("ℹ️ زمان پخش در این جهت قابل جابه‌جایی نیست.")
+            return
+        track["offset"] = target
+        ffmpeg_args = f"-ss {target:.2f} -atend -af atempo={float(track.get('speed', 1.0)):.1f}"
+        if track.get("is_video"):
+            stream = MediaStream(
+                track["url"],
+                video_parameters=VideoQuality.SD_360p,
+                video_flags=MediaStream.Flags.REQUIRED,
+                ffmpeg_parameters=ffmpeg_args,
+            )
+        else:
+            stream = MediaStream(track["url"], ffmpeg_parameters=ffmpeg_args)
+        await voice_calls.play(chat.id, stream)
+        track["paused"] = False
+        direction_fa = "جلو" if forward else "عقب"
+        direction_en = "forward" if forward else "backward"
+        await message.reply_text(
+            f"⏩ پخش {actual} ثانیه به {direction_fa} رفت.\\n"
+            f"⏩ Playback jumped {actual} seconds {direction_en}."
+        )
+    except Exception as exc:
+        log.exception("Seek command failed for chat %s", chat.id)
+        await message.reply_text(f"❌ جابه‌جایی زمان پخش ناموفق بود: {str(exc)[:300]}")
+
+
 async def set_volume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_player_access(update, context):
         return
@@ -647,6 +711,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["play", "p"], play))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*پخش\s*$"), play_word))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*صدا\s*[0-9۰-۹٠-٩]{1,3}\s*$"), set_volume_command))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*(?:جلو|پرش\s+جلو|عقب|پرش\s+عقب|front(?:\s+jump)?|back(?:\s+jump)?)\s+[0-9۰-۹٠-٩]{1,6}\s*$", flags=re.IGNORECASE), seek_command))
     app.add_handler(CommandHandler("pause", pause))
     app.add_handler(CommandHandler("resume", resume))
     app.add_handler(CommandHandler("stop", stop))
