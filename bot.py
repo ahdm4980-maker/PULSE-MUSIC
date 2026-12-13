@@ -8,6 +8,8 @@ import re
 from typing import Any
 import tempfile
 import time
+import shutil
+import subprocess
 
 import yt_dlp
 from dotenv import load_dotenv
@@ -19,6 +21,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 from music_queue import MusicQueueStore, QueueFullError
+from stream_diagnostics import is_startup_stream_end, stream_source_label
 from pytgcalls import PyTgCalls
 from pytgcalls import filters as pytgcalls_filters
 from pytgcalls.types import MediaStream, StreamEnded
@@ -109,6 +112,11 @@ queue_locks: dict[int, asyncio.Lock] = {}
 telegram_bot = None
 suppress_end_until: dict[int, float] = {}
 last_stream_end_at: dict[int, float] = {}
+try:
+    STREAM_STARTUP_GRACE_SECONDS = max(3.0, float(os.getenv("STREAM_STARTUP_GRACE_SECONDS", "10")))
+except ValueError:
+    STREAM_STARTUP_GRACE_SECONDS = 10.0
+    log.warning("Invalid STREAM_STARTUP_GRACE_SECONDS; using 10 seconds")
 
 
 def load_player_admins() -> None:
@@ -275,6 +283,29 @@ async def panel_text(chat_id: int, track: dict[str, Any]) -> str:
     )
 
 
+def check_ffmpeg_runtime() -> None:
+    """Record whether the host has a usable FFmpeg executable before playback."""
+    ffmpeg_path = shutil.which("ffmpeg")
+    if not ffmpeg_path:
+        log.error("FFmpeg executable not found on PATH; media streams may fail before playback.")
+        return
+    try:
+        result = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        version_line = next((line.strip() for line in result.stdout.splitlines() if line.strip()), "version output unavailable")
+        if result.returncode == 0:
+            log.info("FFmpeg runtime ready: %s (%s)", ffmpeg_path, version_line[:140])
+        else:
+            log.error("FFmpeg version check failed (exit=%s): %s", result.returncode, (result.stderr or version_line)[:300])
+    except Exception:
+        log.exception("Could not verify FFmpeg runtime")
+
+
 def validate_config() -> None:
     missing = [
         key for key, value in {
@@ -420,16 +451,46 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
         old_track = active_tracks.get(chat_id)
         if old_track:
             suppress_end_until[chat_id] = time.monotonic() + 2.5
-        await voice_calls.play(chat_id, _media_stream(url, bool(request.get("is_video"))))
+        started_at = time.monotonic()
+        source_label = stream_source_label(url, local_file=bool(file_path))
         track = {
             "title": title, "url": url, "duration": duration,
             "paused": False, "volume": 100, "speed": 1.0, "offset": 0,
             "muted": False, "is_video": bool(request.get("is_video")),
             "file_path": file_path, "request": request,
             "requester": request.get("requester", "ناشناس"),
+            "started_at": started_at, "source_label": source_label,
+            "startup_pending": True, "startup_failed": False,
+            "panel_message_id": None,
         }
+        log.info(
+            "Submitting voice stream: chat=%s kind=%s source=%s video=%s duration=%s",
+            chat_id, request.get("kind", "query"), source_label,
+            bool(request.get("is_video")), duration,
+        )
+        # Register the pending track before play() so a very early StreamEnded
+        # event can be classified instead of being mistaken for normal completion.
         active_tracks[chat_id] = track
+        try:
+            await voice_calls.play(chat_id, _media_stream(url, bool(request.get("is_video"))))
+        except Exception:
+            if active_tracks.get(chat_id) is track:
+                if old_track is not None:
+                    active_tracks[chat_id] = old_track
+                else:
+                    active_tracks.pop(chat_id, None)
+            log.exception(
+                "PyTgCalls rejected voice stream: chat=%s kind=%s source=%s",
+                chat_id, request.get("kind", "query"), source_label,
+            )
+            if file_path:
+                _cleanup_track({"file_path": file_path})
+            raise
+        track["startup_pending"] = False
         _cleanup_track(old_track)
+        if track.get("startup_failed"):
+            return track
+        log.info("PyTgCalls accepted voice stream: chat=%s source=%s", chat_id, source_label)
         return track
     except Exception:
         if file_path:
@@ -467,11 +528,32 @@ async def _advance_after_end(chat_id: int) -> None:
             except QueueFullError:
                 log.warning("Repeat skipped because queue is full for chat %s", chat_id)
         next_track = await _start_next_locked(chat_id)
+        if next_track and next_track.get("startup_failed"):
+            next_track["panel_message_id"] = current.get("panel_message_id") if current else None
+            if telegram_bot is not None and next_track.get("panel_message_id"):
+                try:
+                    await telegram_bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=next_track["panel_message_id"],
+                        text="⚠️ شروع آهنگ بعدی ناموفق بود. اکانت در ویس باقی ماند و درخواست در ابتدای صف قرار گرفت؛ برای تلاش دوباره «ادامه صف» را بفرست.",
+                    )
+                except Exception:
+                    log.exception("Could not update panel after early stream failure in chat %s", chat_id)
+            return
         if next_track and telegram_bot is not None:
+            next_track["panel_message_id"] = current.get("panel_message_id") if current else None
             try:
-                await telegram_bot.send_message(chat_id, f"▶️ آهنگ بعدی: {next_track['title']}")
+                if next_track.get("panel_message_id"):
+                    await telegram_bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=next_track["panel_message_id"],
+                        text=await panel_text(chat_id, next_track),
+                        reply_markup=playback_panel(next_track),
+                    )
+                else:
+                    await telegram_bot.send_message(chat_id, f"▶️ آهنگ بعدی: {next_track['title']}")
             except Exception:
-                log.warning("Could not announce next track in chat %s", chat_id)
+                log.exception("Could not update panel for next track in chat %s", chat_id)
         elif telegram_bot is not None:
             try:
                 await voice_calls.leave_call(chat_id)
@@ -483,8 +565,8 @@ async def _advance_after_end(chat_id: int) -> None:
 async def _stream_end_handler(_: PyTgCalls, update: StreamEnded) -> None:
     chat_id = int(update.chat_id)
     now = time.monotonic()
-    # Ignore late leave/stop notifications; only a known active track can advance.
-    if chat_id not in active_tracks:
+    track = active_tracks.get(chat_id)
+    if track is None:
         return
     if now < suppress_end_until.get(chat_id, 0):
         return
@@ -492,6 +574,44 @@ async def _stream_end_handler(_: PyTgCalls, update: StreamEnded) -> None:
     if now - last_stream_end_at.get(chat_id, 0.0) < 3.0:
         return
     last_stream_end_at[chat_id] = now
+
+    elapsed = max(0.0, now - float(track.get("started_at", now)))
+    if is_startup_stream_end(float(track.get("started_at", now)), now, STREAM_STARTUP_GRACE_SECONDS):
+        # A stream ending almost immediately is a startup failure, not a finished song.
+        # Keep the user account in the voice chat and retain the request for a manual retry.
+        track["startup_failed"] = True
+        active_tracks.pop(chat_id, None)
+        _cleanup_track(track)
+        request = track.get("request")
+        if request:
+            try:
+                music_queue.add(chat_id, request, front=True)
+            except QueueFullError:
+                log.exception("Could not preserve early-ended track in queue for chat %s", chat_id)
+        log.error(
+            "Voice stream ended during startup: chat=%s elapsed=%.2fs grace=%.2fs source=%s kind=%s video=%s duration=%s; userbot kept in call",
+            chat_id, elapsed, STREAM_STARTUP_GRACE_SECONDS,
+            track.get("source_label", "unknown"),
+            (request or {}).get("kind", "unknown"),
+            bool(track.get("is_video")), track.get("duration", 0),
+        )
+        failure_text = (
+            "⚠️ پخش قبل از شروع صدا متوقف شد. اکانت را از ویس خارج نکردم و درخواست را در ابتدای صف نگه داشتم. "
+            "خطای شروع استریم در گزارش برنامه ثبت شد؛ برای تلاش دوباره «ادامه صف» را بفرست."
+        )
+        if telegram_bot is not None and not track.get("startup_pending"):
+            try:
+                panel_message_id = track.get("panel_message_id")
+                if panel_message_id:
+                    await telegram_bot.edit_message_text(
+                        chat_id=chat_id, message_id=panel_message_id, text=failure_text,
+                    )
+                else:
+                    await telegram_bot.send_message(chat_id, failure_text)
+            except Exception:
+                log.exception("Could not report early stream failure in chat %s", chat_id)
+        return
+
     await _advance_after_end(chat_id)
 
 
@@ -681,6 +801,12 @@ async def do_play(
             return
         track = await _start_next_locked(chat.id)
     if track:
+        track["panel_message_id"] = status.message_id
+        if track.get("startup_failed"):
+            await status.edit_text(
+                "⚠️ پخش قبل از شروع صدا متوقف شد. درخواست در ابتدای صف نگه داشته شد؛ برای تلاش دوباره «ادامه صف» را بفرست."
+            )
+            return
         await status.edit_text(
             await panel_text(chat.id, track),
             reply_markup=playback_panel(track),
@@ -1027,6 +1153,7 @@ async def post_init(application: Application) -> None:
     await user_client.connect()
     if not await user_client.is_user_authorized():
         raise RuntimeError("SESSION_STRING معتبر نیست؛ نشست اکانت پخش باید دوباره ساخته شود.")
+    check_ffmpeg_runtime()
     voice_calls = PyTgCalls(user_client)
     voice_calls.on_update(pytgcalls_filters.stream_end())(_stream_end_handler)
     await voice_calls.start()
