@@ -26,6 +26,9 @@ logging.basicConfig(
 )
 log = logging.getLogger("pulse-music")
 
+# Temporarily expose FFmpeg video-conversion diagnostics from PyTgCalls.
+logging.getLogger("ffmpeg").setLevel(logging.DEBUG)
+
 # Sentry is enabled when SENTRY_DSN is configured in the hosting environment.
 # Keep the DSN out of the source code and Git history.
 sentry_sdk.init(
