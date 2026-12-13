@@ -495,7 +495,7 @@ async def seek_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         direction_fa = "جلو" if forward else "عقب"
         direction_en = "forward" if forward else "backward"
         await message.reply_text(
-            f"⏩ پخش {actual} ثانیه به {direction_fa} رفت.\\n"
+            f"⏩ پخش {actual} ثانیه به {direction_fa} رفت.\n"
             f"⏩ Playback jumped {actual} seconds {direction_en}."
         )
     except Exception as exc:
