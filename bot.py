@@ -21,7 +21,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 from music_queue import MusicQueueStore, QueueFullError
-from stream_diagnostics import inspect_local_media, is_startup_stream_end, stream_source_label
+from stream_diagnostics import build_media_ffmpeg_parameters, inspect_local_media, is_startup_stream_end, stream_source_label
 from pytgcalls import PyTgCalls
 from pytgcalls import filters as pytgcalls_filters
 from pytgcalls.types import MediaStream, StreamEnded
@@ -35,7 +35,10 @@ logging.basicConfig(
 log = logging.getLogger("pulse-music")
 
 # Expose media-pipeline diagnostics without enabling verbose packet-level logging.
-for _logger_name in ("ffmpeg", "pytgcalls", "ntgcalls", "av"):
+# PyTgCalls 3.0.1 derives its FFmpeg subprocess verbosity from this logger level:
+# DEBUG enables FFmpeg info output so stream-time failures are visible in host logs.
+logging.getLogger("ffmpeg").setLevel(logging.DEBUG)
+for _logger_name in ("pytgcalls", "ntgcalls", "av"):
     logging.getLogger(_logger_name).setLevel(logging.INFO)
 # HTTPX INFO messages contain full Telegram API URLs, including bot credentials.
 for _logger_name in ("httpx", "httpcore", "telegram.request", "telegram.ext.ExtBot"):
@@ -416,17 +419,25 @@ def _cleanup_track(track: dict[str, Any] | None) -> None:
 
 
 def _media_stream(url: str, is_video: bool, offset: float = 0, speed: float = 1.0) -> MediaStream:
-    ffmpeg_args = f"-threads 1 -af atempo={max(0.5, min(2.0, speed)):.1f}"
-    if offset > 0:
-        ffmpeg_args = f"-ss {offset:.2f} " + ffmpeg_args
+    ffmpeg_args = build_media_ffmpeg_parameters(
+        is_video=is_video,
+        offset=offset,
+        speed=speed,
+    )
     if is_video:
         return MediaStream(
             url,
+            audio_flags=MediaStream.Flags.REQUIRED,
             video_parameters=VideoParameters(width=480, height=854, frame_rate=15),
             video_flags=MediaStream.Flags.REQUIRED,
-            ffmpeg_parameters=f"{ffmpeg_args} -sws_flags fast_bilinear",
+            ffmpeg_parameters=ffmpeg_args,
         )
-    return MediaStream(url, ffmpeg_parameters=ffmpeg_args)
+    return MediaStream(
+        url,
+        audio_flags=MediaStream.Flags.REQUIRED,
+        video_flags=MediaStream.Flags.IGNORE,
+        ffmpeg_parameters=ffmpeg_args,
+    )
 
 
 async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any]:
@@ -1123,16 +1134,12 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             duration = int(track.get("duration", 0))
             position = max(0, min(position, max(0, duration - 1))) if duration else max(0, position)
             track["offset"] = position
-            ffmpeg_args = f"-ss {position:.2f} -atend -af atempo={track['speed']:.1f}"
-            if track.get("is_video"):
-                stream = MediaStream(
-                    track["url"],
-                    video_parameters=VideoParameters(width=480, height=854, frame_rate=15),
-                    video_flags=MediaStream.Flags.REQUIRED,
-                    ffmpeg_parameters=f"{ffmpeg_args} -atend -threads 1 -sws_flags fast_bilinear",
-                )
-            else:
-                stream = MediaStream(track["url"], ffmpeg_parameters=ffmpeg_args)
+            stream = _media_stream(
+                track["url"],
+                bool(track.get("is_video")),
+                offset=position,
+                speed=float(track.get("speed", 1.0)),
+            )
             suppress_end_until[chat_id] = time.monotonic() + 2.5
             await voice_calls.play(chat_id, stream)
             track["paused"] = False
