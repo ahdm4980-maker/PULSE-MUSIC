@@ -427,7 +427,7 @@ async def play(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not query and update.effective_message.reply_to_message:
         await play_replied_message(update, context)
     else:
-        await do_play(update, query)
+        await do_play(update, context, query)
 
 
 async def play_word(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
