@@ -313,6 +313,41 @@ async def play_word(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await play_replied_message(update, context)
 
 
+def normalize_digits(value: str) -> str:
+    translation = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+    return value.translate(translation)
+
+
+async def set_volume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    match = re.fullmatch(r"\s*صدا\s*([0-9۰-۹٠-٩]{1,3})\s*", message.text or "")
+    if not match:
+        return
+    volume = int(normalize_digits(match.group(1)))
+    if not 0 <= volume <= 200:
+        await message.reply_text("❌ میزان صدا باید بین ۰ تا ۲۰۰ باشد.\nVolume must be between 0 and 200.")
+        return
+    if not is_group(update):
+        await message.reply_text("این فرمان فقط داخل گروه قابل استفاده است.\nThis command is only available in groups.")
+        return
+    try:
+        await voice_calls.change_volume_call(chat.id, volume)
+        track = active_tracks.get(chat.id)
+        if track is not None:
+            track["volume"] = volume
+            track["muted"] = volume == 0
+            if volume:
+                track["last_volume"] = volume
+        await message.reply_text(
+            f"🔊 میزان صدا روی {volume}٪ تنظیم شد.\n"
+            f"🔊 Volume set to {volume}%."
+        )
+    except Exception as exc:
+        log.exception("Volume command failed for chat %s", chat.id)
+        await message.reply_text(f"❌ تنظیم صدا ناموفق بود.\nVolume change failed: {str(exc)[:300]}")
+
+
 async def voice_action(update: Update, action: str) -> None:
     message = update.effective_message
     chat = update.effective_chat
@@ -471,6 +506,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["music", "m"], music))
     app.add_handler(CommandHandler(["play", "p"], play))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*پخش\s*$"), play_word))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*صدا\s*[0-9۰-۹٠-٩]{1,3}\s*$"), set_volume_command))
     app.add_handler(CommandHandler("pause", pause))
     app.add_handler(CommandHandler("resume", resume))
     app.add_handler(CommandHandler("stop", stop))
