@@ -328,12 +328,14 @@ def is_group(update: Update) -> bool:
     return bool(chat and chat.type in (ChatType.GROUP, ChatType.SUPERGROUP))
 
 
-def extract_audio(query: str) -> dict[str, Any]:
-    """Resolve a direct media URL, or search SoundCloud before YouTube."""
+def extract_audio(query: str, is_video: bool = False) -> dict[str, Any]:
+    """Resolve a playable audio-only or combined audio/video source."""
     options = {
         "quiet": True,
         "no_warnings": True,
-        "format": "bestaudio/best",
+        # A single combined format is required because PyTgCalls receives one
+        # input URL. Do not select separate DASH audio/video URLs here.
+        "format": "best[acodec!=none][vcodec!=none]" if is_video else "bestaudio/best",
         "noplaylist": True,
         "skip_download": True,
         "socket_timeout": 20,
@@ -355,6 +357,14 @@ def extract_audio(query: str) -> dict[str, Any]:
                 entries = [item for item in data["entries"] if item]
                 data = entries[0] if entries else None
             if data and data.get("url"):
+                audio_codec = str(data.get("acodec") or "").lower()
+                video_codec = str(data.get("vcodec") or "").lower()
+                data["pulse_has_audio"] = bool(audio_codec and audio_codec != "none")
+                data["pulse_has_video"] = bool(video_codec and video_codec != "none")
+                if is_video and not data["pulse_has_video"]:
+                    raise ValueError("منبع پیدا شد، اما فایل ترکیبیِ دارای تصویر برای پخش ویدیو ندارد.")
+                if not is_video and not data["pulse_has_audio"]:
+                    raise ValueError("منبع پیدا شد، اما ترک صوتی قابل پخش ندارد.")
                 data["pulse_source"] = data.get("extractor_key") or "direct"
                 return data
             errors.append(f"{target.split(':', 1)[0]}: نتیجه قابل پخش پیدا نشد")
@@ -504,8 +514,14 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
             title = request.get("title") or "رسانهٔ تلگرام"
             duration = int(request.get("duration") or 0)
         else:
-            info = await asyncio.to_thread(extract_audio, request["query"])
+            info = await asyncio.to_thread(
+                extract_audio,
+                request["query"],
+                bool(request.get("is_video")),
+            )
             url = info["url"]
+            request["has_audio"] = bool(info.get("pulse_has_audio", True))
+            request["has_video"] = bool(info.get("pulse_has_video", request.get("is_video")))
             title = info.get("title") or request["query"]
             duration = int(info.get("duration") or 0)
 
