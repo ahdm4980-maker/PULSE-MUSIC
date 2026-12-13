@@ -125,24 +125,49 @@ def is_group(update: Update) -> bool:
 
 
 def extract_audio(query: str) -> dict[str, Any]:
+    """Resolve a direct media URL, or search SoundCloud before YouTube."""
     options = {
         "quiet": True,
         "no_warnings": True,
         "format": "bestaudio/best",
         "noplaylist": True,
-        "default_search": "ytsearch1",
         "skip_download": True,
+        "socket_timeout": 20,
+        "retries": 1,
     }
-    with yt_dlp.YoutubeDL(options) as ydl:
-        data = ydl.extract_info(query, download=False)
-    if data and data.get("entries") is not None:
-        entries = [item for item in data["entries"] if item]
-        if not entries:
-            raise ValueError("نتیجه‌ای برای این جست‌وجو پیدا نشد.")
-        data = entries[0]
-    if not data or not data.get("url"):
-        raise ValueError("آدرس پخش برای این آهنگ پیدا نشد.")
-    return data
+
+    is_url = bool(re.match(r"^https?://", query.strip(), re.IGNORECASE))
+    attempts = [query] if is_url else [
+        f"scsearch1:{query}",
+        f"ytsearch1:{query}",
+    ]
+    errors: list[str] = []
+
+    for target in attempts:
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                data = ydl.extract_info(target, download=False)
+            if data and data.get("entries") is not None:
+                entries = [item for item in data["entries"] if item]
+                data = entries[0] if entries else None
+            if data and data.get("url"):
+                data["pulse_source"] = data.get("extractor_key") or "direct"
+                return data
+            errors.append(f"{target.split(':', 1)[0]}: نتیجه قابل پخش پیدا نشد")
+        except Exception as exc:
+            source = "لینک مستقیم" if is_url else target.split(":", 1)[0]
+            errors.append(f"{source}: {str(exc)[:220]}")
+            log.warning("Audio source %s failed: %s", source, str(exc)[:300])
+
+    if is_url:
+        raise ValueError(
+            "این لینک قابل دریافت نیست. اگر لینک یوتیوب خطای تأیید می‌دهد، "
+            "نام آهنگ و خواننده را به‌جای لینک بفرست تا منبع دیگری جست‌وجو شود."
+        )
+    raise ValueError(
+        "در SoundCloud و YouTube منبع قابل پخش پیدا نشد. "
+        + " | ".join(errors)
+    )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
