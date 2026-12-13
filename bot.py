@@ -21,7 +21,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 from music_queue import MusicQueueStore, QueueFullError
-from stream_diagnostics import build_media_ffmpeg_parameters, inspect_local_media, is_startup_stream_end, stream_source_label
+from stream_diagnostics import build_media_ffmpeg_parameters, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label
 from pytgcalls import PyTgCalls
 from pytgcalls import filters as pytgcalls_filters
 from pytgcalls.types import MediaStream, StreamEnded
@@ -418,24 +418,36 @@ def _cleanup_track(track: dict[str, Any] | None) -> None:
             log.warning("Could not remove temporary media file")
 
 
-def _media_stream(url: str, is_video: bool, offset: float = 0, speed: float = 1.0) -> MediaStream:
+def _media_stream(
+    url: str,
+    is_video: bool,
+    offset: float = 0,
+    speed: float = 1.0,
+    has_audio: bool = True,
+) -> MediaStream:
     ffmpeg_args = build_media_ffmpeg_parameters(
         is_video=is_video,
         offset=offset,
         speed=speed,
     )
+    audio_required, video_required = media_stream_flags(
+        is_video=is_video,
+        has_audio=has_audio,
+    )
+    audio_flag = MediaStream.Flags.REQUIRED if audio_required else MediaStream.Flags.IGNORE
+    video_flag = MediaStream.Flags.REQUIRED if video_required else MediaStream.Flags.IGNORE
     if is_video:
         return MediaStream(
             url,
-            audio_flags=MediaStream.Flags.REQUIRED,
+            audio_flags=audio_flag,
             video_parameters=VideoParameters(width=480, height=854, frame_rate=15),
-            video_flags=MediaStream.Flags.REQUIRED,
+            video_flags=video_flag,
             ffmpeg_parameters=ffmpeg_args,
         )
     return MediaStream(
         url,
-        audio_flags=MediaStream.Flags.REQUIRED,
-        video_flags=MediaStream.Flags.IGNORE,
+        audio_flags=audio_flag,
+        video_flags=video_flag,
         ffmpeg_parameters=ffmpeg_args,
     )
 
@@ -452,12 +464,29 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
             tg_file = await telegram_bot.get_file(request["file_id"])
             await tg_file.download_to_drive(custom_path=file_path)
             diagnostic = await asyncio.to_thread(inspect_local_media, file_path)
+            if diagnostic.get("probe_exit") == 0:
+                request["has_audio"] = bool(diagnostic.get("has_audio"))
+                request["has_video"] = bool(diagnostic.get("has_video"))
+                if request.get("is_video") and not request["has_video"]:
+                    raise ValueError("فایل به‌عنوان ویدیو ارسال شده، اما ترک تصویری معتبر ندارد.")
+                if not request.get("is_video") and not request["has_audio"]:
+                    raise ValueError("فایل صوتی ترک صوتی قابل پخش ندارد.")
+                if request.get("is_video") and not request["has_audio"]:
+                    log.info(
+                        "Silent video/animation detected; audio stream disabled: chat=%s media_type=%s",
+                        chat_id, request.get("media_type", "video"),
+                    )
+            else:
+                # If probing is unavailable, retain the previous safe assumption for
+                # ordinary audio/video files; never infer silence from a failed probe.
+                request.setdefault("has_audio", True)
             diagnostic["probe_stderr"] = str(diagnostic.get("probe_stderr") or "").replace(file_path, "[temporary-media]")
             diagnostic["decode_stderr"] = str(diagnostic.get("decode_stderr") or "").replace(file_path, "[temporary-media]")
             log.info(
-                "Local media probe: chat=%s size=%s format=%s duration=%s streams=%s probe_exit=%s decode_exit=%s tools_available=%s",
+                "Local media probe: chat=%s size=%s format=%s duration=%s has_audio=%s has_video=%s streams=%s probe_exit=%s decode_exit=%s tools_available=%s",
                 chat_id, diagnostic.get("size_bytes"), diagnostic.get("format"),
-                diagnostic.get("duration"), json.dumps(diagnostic.get("streams", []), ensure_ascii=False),
+                diagnostic.get("duration"), diagnostic.get("has_audio"), diagnostic.get("has_video"),
+                json.dumps(diagnostic.get("streams", []), ensure_ascii=False),
                 diagnostic.get("probe_exit"), diagnostic.get("decode_exit"), diagnostic.get("available"),
             )
             if diagnostic.get("probe_exit") not in (0, None) or diagnostic.get("decode_exit") not in (0, None):
@@ -489,6 +518,8 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
             "title": title, "url": url, "duration": duration,
             "paused": False, "volume": 100, "speed": 1.0, "offset": 0,
             "muted": False, "is_video": bool(request.get("is_video")),
+            "has_audio": bool(request.get("has_audio", True)),
+            "media_type": request.get("media_type", "video" if request.get("is_video") else "audio"),
             "file_path": file_path, "request": request,
             "requester": request.get("requester", "ناشناس"),
             "started_at": started_at, "source_label": source_label,
@@ -504,7 +535,14 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
         # event can be classified instead of being mistaken for normal completion.
         active_tracks[chat_id] = track
         try:
-            await voice_calls.play(chat_id, _media_stream(url, bool(request.get("is_video"))))
+            await voice_calls.play(
+                chat_id,
+                _media_stream(
+                    url,
+                    bool(request.get("is_video")),
+                    has_audio=bool(request.get("has_audio", True)),
+                ),
+            )
         except Exception:
             if active_tracks.get(chat_id) is track:
                 if old_track is not None:
@@ -800,6 +838,7 @@ async def do_play(
     title_override: str | None = None,
     duration: int = 0,
     is_video: bool = False,
+    media_type: str | None = None,
 ) -> None:
     if not await require_player_access(update, context):
         return
@@ -818,6 +857,8 @@ async def do_play(
         "title": title_override or query,
         "duration": int(duration or 0),
         "is_video": bool(is_video),
+        "media_type": media_type or ("video" if is_video else "audio"),
+        "has_audio": True,
         "requester": requester,
         "requester_id": requester_id,
     }
@@ -854,13 +895,23 @@ async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYP
     if not replied:
         await message.reply_text("برای پخش مستقیم، روی پیام صوتی یا ویدیو ریپلای کن و «پخش» را بفرست.")
         return
-    media = replied.audio or replied.video or replied.voice
-    is_video = replied.video is not None
+    media = replied.animation or replied.audio or replied.video or replied.video_note or replied.voice
+    is_animation = replied.animation is not None
+    is_video = is_animation or replied.video is not None or replied.video_note is not None
+    media_type = (
+        "animation" if is_animation else
+        "video" if is_video else
+        "audio" if (replied.audio or replied.voice) else
+        None
+    )
     if not media and replied.document:
         mime = (replied.document.mime_type or "").lower()
-        if mime.startswith(("audio/", "video/")):
+        filename = (replied.document.file_name or "").lower()
+        if mime.startswith(("audio/", "video/")) or mime == "image/gif" or filename.endswith(".gif"):
             media = replied.document
-            is_video = mime.startswith("video/")
+            is_animation = mime == "image/gif" or filename.endswith(".gif")
+            is_video = mime.startswith("video/") or is_animation
+            media_type = "animation" if is_animation else "video" if is_video else "audio"
     if media:
         title = (
             getattr(media, "title", None)
@@ -873,6 +924,7 @@ async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYP
             title_override=title,
             duration=int(getattr(media, "duration", 0) or 0),
             is_video=is_video,
+            media_type=media_type,
         )
         return
     replied_text = (replied.text or replied.caption or "").strip()
@@ -952,6 +1004,7 @@ async def seek_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             bool(track.get("is_video")),
             offset=target,
             speed=float(track.get("speed", 1.0)),
+            has_audio=bool(track.get("has_audio", True)),
         )
         suppress_end_until[chat.id] = time.monotonic() + 2.5
         await voice_calls.play(chat.id, stream)
@@ -1135,6 +1188,7 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 bool(track.get("is_video")),
                 offset=position,
                 speed=float(track.get("speed", 1.0)),
+                has_audio=bool(track.get("has_audio", True)),
             )
             suppress_end_until[chat_id] = time.monotonic() + 2.5
             await voice_calls.play(chat_id, stream)
