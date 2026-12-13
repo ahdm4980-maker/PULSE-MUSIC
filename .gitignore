@@ -7,3 +7,10 @@ __pycache__/
 venv/
 .cache/
 downloads/
+
+# Runtime state (never commit queue or local music-admin data)
+music_queue.sqlite3
+music_queue.sqlite3-shm
+music_queue.sqlite3-wal
+player_admins.json
+*.tmp
