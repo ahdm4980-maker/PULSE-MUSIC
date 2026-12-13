@@ -46,14 +46,64 @@ play_locks: dict[int, asyncio.Lock] = {}
 active_tracks: dict[int, dict[str, Any]] = {}
 
 
-def playback_panel(paused: bool = False) -> InlineKeyboardMarkup:
+def format_time(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+
+def playback_panel(track: dict[str, Any]) -> InlineKeyboardMarkup:
+    paused = bool(track.get("paused"))
+    volume = int(track.get("volume", 100))
+    speed = float(track.get("speed", 1.0))
     toggle = InlineKeyboardButton(
         "▶️ ادامه" if paused else "⏸ مکث",
         callback_data="pulse:resume" if paused else "pulse:pause",
     )
     return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("⏪ ۳۰ ثانیه", callback_data="pulse:seek:-30"),
+            InlineKeyboardButton("⏩ ۳۰ ثانیه", callback_data="pulse:seek:30"),
+        ],
         [toggle, InlineKeyboardButton("⏹ توقف", callback_data="pulse:stop")],
+        [
+            InlineKeyboardButton("➖ صدا", callback_data="pulse:volume:-10"),
+            InlineKeyboardButton(f"🔊 {volume}٪", callback_data="pulse:refresh"),
+            InlineKeyboardButton("➕ صدا", callback_data="pulse:volume:10"),
+        ],
+        [
+            InlineKeyboardButton("🐢 سرعت", callback_data="pulse:speed:-0.1"),
+            InlineKeyboardButton(f"⚡ {speed:.1f}x", callback_data="pulse:refresh"),
+            InlineKeyboardButton("🚀 سرعت", callback_data="pulse:speed:0.1"),
+        ],
+        [
+            InlineKeyboardButton("🔕 بی‌صدا", callback_data="pulse:mute"),
+            InlineKeyboardButton("✖️ بستن پنل", callback_data="pulse:close"),
+        ],
     ])
+
+
+async def panel_text(chat_id: int, track: dict[str, Any]) -> str:
+    elapsed = float(track.get("offset", 0))
+    if not track.get("paused"):
+        try:
+            elapsed += float(await voice_calls.time(chat_id))
+        except Exception:
+            pass
+    duration = int(track.get("duration", 0))
+    if duration:
+        elapsed = min(elapsed, duration)
+        filled = min(10, int((elapsed / duration) * 10))
+        bar = "●" + "━" * filled + "○" + "─" * (9 - filled)
+        timing = f"{format_time(elapsed)} {bar} {format_time(duration)}"
+    else:
+        timing = f"زمان پخش: {format_time(elapsed)}"
+    state = "⏸ مکث شده" if track.get("paused") else "🟢 در حال پخش"
+    return (
+        f"🎵 **{track['title']}**\n"
+        f"{timing}\n"
+        f"{state}  •  🔊 {track.get('volume', 100)}٪  •  "
+        f"سرعت {track.get('speed', 1.0):.1f}x"
+    )
 
 
 def validate_config() -> None:
@@ -130,11 +180,21 @@ async def do_play(update: Update, query: str) -> None:
         async with lock:
             await voice_calls.play(chat.id, MediaStream(info["url"]))
         title = info.get("title") or query
-        active_tracks[chat.id] = {"title": title, "paused": False}
+        track = {
+            "title": title,
+            "url": info["url"],
+            "duration": int(info.get("duration") or 0),
+            "paused": False,
+            "volume": 100,
+            "speed": 1.0,
+            "offset": 0,
+            "muted": False,
+        }
+        active_tracks[chat.id] = track
         await status.edit_text(
-            f"🎵 اکنون در ویس‌چت در حال پخش است\n\n{title}\n\n"
-            "🟢 وضعیت: در حال پخش\n🔊 محل پخش: گروه",
-            reply_markup=playback_panel(),
+            await panel_text(chat.id, track),
+            reply_markup=playback_panel(track),
+            parse_mode="Markdown",
         )
     except Exception as exc:
         log.exception("Playback failed for chat %s", chat.id)
@@ -181,32 +241,73 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
     await query.answer()
     chat_id = query.message.chat.id
-    action = (query.data or "").split(":", 1)[-1]
+    parts = (query.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
     track = active_tracks.get(chat_id)
     if not track:
         await query.edit_message_text("ℹ️ پخشی برای کنترل وجود ندارد.")
         return
     try:
         if action == "pause":
+            try:
+                track["offset"] += float(await voice_calls.time(chat_id))
+            except Exception:
+                pass
             await voice_calls.pause(chat_id)
             track["paused"] = True
-            await query.edit_message_text(
-                f"🎵 {track['title']}\n\n⏸ وضعیت: مکث شده",
-                reply_markup=playback_panel(paused=True),
-            )
         elif action == "resume":
             await voice_calls.resume(chat_id)
             track["paused"] = False
-            await query.edit_message_text(
-                f"🎵 {track['title']}\n\n🟢 وضعیت: در حال پخش",
-                reply_markup=playback_panel(),
-            )
         elif action == "stop":
             await voice_calls.leave_call(chat_id)
             active_tracks.pop(chat_id, None)
             await query.edit_message_text("⏹ پخش متوقف شد.")
-        else:
+            return
+        elif action == "volume":
+            delta = int(parts[2])
+            track["volume"] = max(0, min(200, int(track.get("volume", 100)) + delta))
+            track["muted"] = track["volume"] == 0
+            await voice_calls.change_volume_call(chat_id, track["volume"])
+        elif action == "mute":
+            if track.get("muted"):
+                track["volume"] = int(track.get("last_volume", 100))
+                track["muted"] = False
+            else:
+                track["last_volume"] = int(track.get("volume", 100)) or 100
+                track["volume"] = 0
+                track["muted"] = True
+            await voice_calls.change_volume_call(chat_id, track["volume"])
+        elif action in ("seek", "speed"):
+            try:
+                elapsed = float(await voice_calls.time(chat_id))
+            except Exception:
+                elapsed = 0
+            position = float(track.get("offset", 0)) + elapsed
+            if action == "seek":
+                position += int(parts[2])
+            else:
+                track["speed"] = max(0.5, min(2.0, round(
+                    float(track.get("speed", 1.0)) + float(parts[2]), 1
+                )))
+            duration = int(track.get("duration", 0))
+            position = max(0, min(position, max(0, duration - 1))) if duration else max(0, position)
+            track["offset"] = position
+            ffmpeg_args = f"-ss {position:.2f} -atend -af atempo={track['speed']:.1f}"
+            await voice_calls.play(chat_id, MediaStream(
+                track["url"], ffmpeg_parameters=ffmpeg_args
+            ))
+            track["paused"] = False
+        elif action == "close":
+            await query.edit_message_reply_markup(reply_markup=None)
+            return
+        elif action != "refresh":
             await query.answer("این دکمه شناخته نشد.", show_alert=True)
+            return
+        await query.edit_message_text(
+            await panel_text(chat_id, track),
+            reply_markup=playback_panel(track),
+            parse_mode="Markdown",
+        )
     except Exception as exc:
         log.exception("Playback panel action %s failed for chat %s", action, chat_id)
         await query.answer(f"خطا در اجرای فرمان: {str(exc)[:180]}", show_alert=True)
@@ -252,7 +353,7 @@ async def post_shutdown(application: Application) -> None:
 def main() -> None:
     validate_config()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
-    app.add_handler(CallbackQueryHandler(playback_callback, pattern=r"^pulse:(pause|resume|stop)$"))
+    app.add_handler(CallbackQueryHandler(playback_callback, pattern=r"^pulse:(pause|resume|stop|refresh|close|mute|volume:-?\d+|seek:-?\d+|speed:-?\d+(?:\.\d+)?)$"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["music", "m"], music))
