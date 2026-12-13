@@ -483,6 +483,9 @@ async def _advance_after_end(chat_id: int) -> None:
 async def _stream_end_handler(_: PyTgCalls, update: StreamEnded) -> None:
     chat_id = int(update.chat_id)
     now = time.monotonic()
+    # Ignore late leave/stop notifications; only a known active track can advance.
+    if chat_id not in active_tracks:
+        return
     if now < suppress_end_until.get(chat_id, 0):
         return
     # Video streams may emit separate audio/video end updates for one track.
