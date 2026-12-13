@@ -305,7 +305,6 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await query.edit_message_text(
             await panel_text(chat_id, track),
             reply_markup=playback_panel(track),
-            parse_mode="Markdown",
         )
     except Exception as exc:
         log.exception("Playback panel action %s failed for chat %s", action, chat_id)
