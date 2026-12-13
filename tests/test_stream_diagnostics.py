@@ -1,7 +1,6 @@
 import json
 import tempfile
 import unittest
-from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
