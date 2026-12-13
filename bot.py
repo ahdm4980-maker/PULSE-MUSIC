@@ -9,9 +9,9 @@ from typing import Any
 import yt_dlp
 from dotenv import load_dotenv
 import sentry_sdk
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from pytgcalls import PyTgCalls
@@ -43,6 +43,17 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0") or 0)
 user_client: TelegramClient | None = None
 voice_calls: PyTgCalls | None = None
 play_locks: dict[int, asyncio.Lock] = {}
+active_tracks: dict[int, dict[str, Any]] = {}
+
+
+def playback_panel(paused: bool = False) -> InlineKeyboardMarkup:
+    toggle = InlineKeyboardButton(
+        "▶️ ادامه" if paused else "⏸ مکث",
+        callback_data="pulse:resume" if paused else "pulse:pause",
+    )
+    return InlineKeyboardMarkup([
+        [toggle, InlineKeyboardButton("⏹ توقف", callback_data="pulse:stop")],
+    ])
 
 
 def validate_config() -> None:
@@ -119,7 +130,12 @@ async def do_play(update: Update, query: str) -> None:
         async with lock:
             await voice_calls.play(chat.id, MediaStream(info["url"]))
         title = info.get("title") or query
-        await status.edit_text(f"▶️ پخش در ویس‌چت شروع شد.\n🎵 {title}")
+        active_tracks[chat.id] = {"title": title, "paused": False}
+        await status.edit_text(
+            f"🎵 اکنون در ویس‌چت در حال پخش است\n\n{title}\n\n"
+            "🟢 وضعیت: در حال پخش\n🔊 محل پخش: گروه",
+            reply_markup=playback_panel(),
+        )
     except Exception as exc:
         log.exception("Playback failed for chat %s", chat.id)
         await status.edit_text(
@@ -157,6 +173,43 @@ async def voice_action(update: Update, action: str) -> None:
     except Exception as exc:
         log.exception("Voice command %s failed", action)
         await message.reply_text(f"❌ اجرای فرمان ناموفق بود: {str(exc)[:500]}")
+
+
+async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or query.message is None:
+        return
+    await query.answer()
+    chat_id = query.message.chat.id
+    action = (query.data or "").split(":", 1)[-1]
+    track = active_tracks.get(chat_id)
+    if not track:
+        await query.edit_message_text("ℹ️ پخشی برای کنترل وجود ندارد.")
+        return
+    try:
+        if action == "pause":
+            await voice_calls.pause(chat_id)
+            track["paused"] = True
+            await query.edit_message_text(
+                f"🎵 {track['title']}\\n\\n⏸ وضعیت: مکث شده",
+                reply_markup=playback_panel(paused=True),
+            )
+        elif action == "resume":
+            await voice_calls.resume(chat_id)
+            track["paused"] = False
+            await query.edit_message_text(
+                f"🎵 {track['title']}\\n\\n🟢 وضعیت: در حال پخش",
+                reply_markup=playback_panel(),
+            )
+        elif action == "stop":
+            await voice_calls.leave_call(chat_id)
+            active_tracks.pop(chat_id, None)
+            await query.edit_message_text("⏹ پخش متوقف شد.")
+        else:
+            await query.answer("این دکمه شناخته نشد.", show_alert=True)
+    except Exception as exc:
+        log.exception("Playback panel action %s failed for chat %s", action, chat_id)
+        await query.answer(f"خطا در اجرای فرمان: {str(exc)[:180]}", show_alert=True)
 
 
 async def pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -199,6 +252,7 @@ async def post_shutdown(application: Application) -> None:
 def main() -> None:
     validate_config()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
+    app.add_handler(CallbackQueryHandler(playback_callback, pattern=r"^pulse:(pause|resume|stop)$"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["music", "m"], music))
