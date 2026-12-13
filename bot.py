@@ -17,7 +17,8 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from pytgcalls import PyTgCalls
-from pytgcalls.types import MediaStream, VideoQuality
+from pytgcalls.types import MediaStream
+from pytgcalls.types.raw import VideoParameters
 
 load_dotenv()
 logging.basicConfig(
@@ -321,7 +322,7 @@ async def do_play(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str
         stream = (
             MediaStream(
                 info["url"],
-                video_parameters=VideoQuality.SD_360p,
+                video_parameters=VideoParameters(width=480, height=854, frame_rate=15),
                 video_flags=MediaStream.Flags.REQUIRED,
                 ffmpeg_parameters="-atend -threads 1 -sws_flags fast_bilinear",
             )
@@ -488,7 +489,7 @@ async def seek_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if track.get("is_video"):
             stream = MediaStream(
                 track["url"],
-                video_parameters=VideoQuality.SD_360p,
+                video_parameters=VideoParameters(width=480, height=854, frame_rate=15),
                 video_flags=MediaStream.Flags.REQUIRED,
                 ffmpeg_parameters=f"{ffmpeg_args} -atend -threads 1 -sws_flags fast_bilinear",
             )
@@ -643,7 +644,7 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             if track.get("is_video"):
                 stream = MediaStream(
                     track["url"],
-                    video_parameters=VideoQuality.SD_360p,
+                    video_parameters=VideoParameters(width=480, height=854, frame_rate=15),
                     video_flags=MediaStream.Flags.REQUIRED,
                     ffmpeg_parameters=f"{ffmpeg_args} -atend -threads 1 -sws_flags fast_bilinear",
                 )
