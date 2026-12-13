@@ -4,7 +4,7 @@ import unittest
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-from stream_diagnostics import inspect_local_media, is_startup_stream_end, stream_source_label
+from stream_diagnostics import build_media_ffmpeg_parameters, inspect_local_media, is_startup_stream_end, stream_source_label
 
 
 class StreamDiagnosticsTests(unittest.TestCase):
@@ -25,6 +25,23 @@ class StreamDiagnosticsTests(unittest.TestCase):
 
     def test_local_file_label(self):
         self.assertEqual(stream_source_label("/tmp/track.media", local_file=True), "local-file")
+
+    def test_audio_ffmpeg_options_disable_video_and_scope_audio_filter_after_input(self):
+        command = build_media_ffmpeg_parameters(is_video=False, speed=1.2)
+        self.assertIn("--base --start -threads 1", command)
+        self.assertIn("--audio --mid -af atempo=1.2", command)
+        self.assertNotIn("--video", command)
+        self.assertNotIn("-ss", command)
+
+    def test_video_ffmpeg_options_include_video_scaler_and_audio_filter(self):
+        command = build_media_ffmpeg_parameters(is_video=True, offset=31.25, speed=0.9)
+        self.assertIn("-ss 31.25", command)
+        self.assertIn("--audio --mid -af atempo=0.9", command)
+        self.assertIn("--video --mid -sws_flags fast_bilinear", command)
+
+    def test_audio_speed_is_clamped(self):
+        command = build_media_ffmpeg_parameters(is_video=False, speed=9.0)
+        self.assertIn("atempo=2.0", command)
 
 
     def test_local_media_probe_and_decode_success(self):
