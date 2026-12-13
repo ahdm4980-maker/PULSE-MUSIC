@@ -182,6 +182,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "🎧 راهنمای PULSE-MUSIC\n\n"
         "/music نام آهنگ یا خواننده — جست‌وجو و پخش در ویس‌چت\n"
         "/play عبارت یا لینک — پخش در ویس‌چت\n"
+        "روی پیام صوتی/ویدیویی ریپلای کن و «پخش» یا /play بفرست تا همان فایل پخش شود.\n"
         "/pause — مکث پخش\n"
         "/resume — ادامه پخش\n"
         "/stop — توقف پخش\n"
@@ -266,7 +267,7 @@ async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYP
             suffix = os.path.splitext(getattr(media, "file_name", "") or "")[1]
             fd, local_path = tempfile.mkstemp(prefix="pulse_track_", suffix=suffix or ".media")
             os.close(fd)
-            telegram_file = await media.get_file()
+            telegram_file = await context.bot.get_file(media.file_id)
             await telegram_file.download_to_drive(custom_path=local_path)
             title = (
                 getattr(media, "title", None)
@@ -469,7 +470,7 @@ def main() -> None:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["music", "m"], music))
     app.add_handler(CommandHandler(["play", "p"], play))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\\s*پخش\\s*$"), play_word))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*پخش\s*$"), play_word))
     app.add_handler(CommandHandler("pause", pause))
     app.add_handler(CommandHandler("resume", resume))
     app.add_handler(CommandHandler("stop", stop))
