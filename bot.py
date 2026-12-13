@@ -191,14 +191,14 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await voice_calls.pause(chat_id)
             track["paused"] = True
             await query.edit_message_text(
-                f"🎵 {track['title']}\\n\\n⏸ وضعیت: مکث شده",
+                f"🎵 {track['title']}\n\n⏸ وضعیت: مکث شده",
                 reply_markup=playback_panel(paused=True),
             )
         elif action == "resume":
             await voice_calls.resume(chat_id)
             track["paused"] = False
             await query.edit_message_text(
-                f"🎵 {track['title']}\\n\\n🟢 وضعیت: در حال پخش",
+                f"🎵 {track['title']}\n\n🟢 وضعیت: در حال پخش",
                 reply_markup=playback_panel(),
             )
         elif action == "stop":
