@@ -4,7 +4,7 @@ import unittest
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-from stream_diagnostics import build_media_ffmpeg_parameters, inspect_local_media, is_startup_stream_end, stream_source_label
+from stream_diagnostics import build_media_ffmpeg_parameters, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label
 
 
 class StreamDiagnosticsTests(unittest.TestCase):
@@ -28,16 +28,27 @@ class StreamDiagnosticsTests(unittest.TestCase):
 
     def test_audio_ffmpeg_options_disable_video_and_scope_audio_filter_after_input(self):
         command = build_media_ffmpeg_parameters(is_video=False, speed=1.2)
-        self.assertIn("--base --start -threads 1", command)
-        self.assertIn("--audio --mid -af atempo=1.2", command)
+        self.assertIn("--base -atstart -threads 1", command)
+        self.assertIn("--audio -atmid -af atempo=1.2", command)
         self.assertNotIn("--video", command)
+        self.assertNotIn("--mid", command)
+        self.assertNotIn("--start", command)
         self.assertNotIn("-ss", command)
 
     def test_video_ffmpeg_options_include_video_scaler_and_audio_filter(self):
         command = build_media_ffmpeg_parameters(is_video=True, offset=31.25, speed=0.9)
         self.assertIn("-ss 31.25", command)
-        self.assertIn("--audio --mid -af atempo=0.9", command)
-        self.assertIn("--video --mid -sws_flags fast_bilinear", command)
+        self.assertIn("--audio -atmid -af atempo=0.9", command)
+        self.assertIn("--video -atmid -sws_flags fast_bilinear", command)
+
+    def test_stream_flags_for_audio_only_media(self):
+        self.assertEqual(media_stream_flags(is_video=False, has_audio=True), (True, False))
+
+    def test_stream_flags_for_video_with_audio(self):
+        self.assertEqual(media_stream_flags(is_video=True, has_audio=True), (True, True))
+
+    def test_stream_flags_for_gif_or_silent_video(self):
+        self.assertEqual(media_stream_flags(is_video=True, has_audio=False), (False, True))
 
     def test_audio_speed_is_clamped(self):
         command = build_media_ffmpeg_parameters(is_video=False, speed=9.0)
@@ -62,6 +73,26 @@ class StreamDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["decode_exit"], 0)
         self.assertEqual(result["format"], "mov,mp4")
         self.assertEqual(result["streams"][0]["codec_name"], "aac")
+        self.assertTrue(result["has_audio"])
+        self.assertFalse(result["has_video"])
+
+    def test_local_media_probe_detects_silent_animation(self):
+        with tempfile.NamedTemporaryFile() as media:
+            probe_output = json.dumps({
+                "format": {"format_name": "mov,mp4", "duration": "4.0"},
+                "streams": [{"codec_type": "video", "codec_name": "h264", "width": 480, "height": 480}],
+            })
+            with patch("stream_diagnostics.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
+                "stream_diagnostics.subprocess.run",
+                side_effect=[
+                    CompletedProcess([], 0, stdout=probe_output, stderr=""),
+                    CompletedProcess([], 0, stdout="", stderr=""),
+                ],
+            ):
+                result = inspect_local_media(media.name)
+        self.assertTrue(result["has_video"])
+        self.assertFalse(result["has_audio"])
+        self.assertEqual(media_stream_flags(is_video=True, has_audio=result["has_audio"]), (False, True))
 
     def test_local_media_probe_failure_is_reported(self):
         with tempfile.NamedTemporaryFile() as media:
