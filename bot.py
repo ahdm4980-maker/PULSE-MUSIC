@@ -47,6 +47,29 @@ sentry_sdk.init(
     enable_logs=True,
 )
 
+
+class _SecretRedactionFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            rendered = re.sub(
+                r"(https?://api\.telegram\.org/bot)[^/\s?]+",
+                r"\1[REDACTED]",
+                rendered,
+            )
+            rendered = re.sub(r"\b[0-9]{6,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED]", rendered)
+            record.msg = rendered
+            record.args = ()
+        except Exception:
+            record.msg = "[log message redaction failed]"
+            record.args = ()
+        return True
+
+
+_redaction_filter = _SecretRedactionFilter()
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(_redaction_filter)
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 API_ID = os.getenv("API_ID", "").strip()
 API_HASH = os.getenv("API_HASH", "").strip()
@@ -63,6 +86,7 @@ music_queue = MusicQueueStore(os.getenv("MUSIC_QUEUE_DB", "music_queue.sqlite3")
 queue_locks: dict[int, asyncio.Lock] = {}
 telegram_bot = None
 suppress_end_until: dict[int, float] = {}
+last_stream_end_at: dict[int, float] = {}
 
 
 def load_player_admins() -> None:
@@ -423,12 +447,23 @@ async def _advance_after_end(chat_id: int) -> None:
                 await telegram_bot.send_message(chat_id, f"▶️ آهنگ بعدی: {next_track['title']}")
             except Exception:
                 log.warning("Could not announce next track in chat %s", chat_id)
+        elif telegram_bot is not None:
+            try:
+                await voice_calls.leave_call(chat_id)
+                await telegram_bot.send_message(chat_id, "✅ صف پخش به پایان رسید.")
+            except Exception:
+                log.warning("Could not finish empty voice call in chat %s", chat_id)
 
 
 async def _stream_end_handler(_: PyTgCalls, update: StreamEnded) -> None:
     chat_id = int(update.chat_id)
-    if time.monotonic() < suppress_end_until.get(chat_id, 0):
+    now = time.monotonic()
+    if now < suppress_end_until.get(chat_id, 0):
         return
+    # Video streams may emit separate audio/video end updates for one track.
+    if now - last_stream_end_at.get(chat_id, 0.0) < 1.0:
+        return
+    last_stream_end_at[chat_id] = now
     await _advance_after_end(chat_id)
 
 
@@ -499,7 +534,9 @@ async def repeat_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
     chat_id = update.effective_chat.id
     text = normalize_fa(update.effective_message.text or "")
-    mode = "track" if "آهنگ" in text else "queue" if "صف" in text else "off"
+    if text.startswith("/repeat"):
+        text = " ".join(context.args).strip().lower()
+    mode = "track" if "آهنگ" in text or "track" in text else "queue" if "صف" in text or "queue" in text else "off"
     music_queue.set_repeat_mode(chat_id, mode)
     label = {"off": "خاموش", "track": "تکرار آهنگ جاری", "queue": "تکرار صف"}[mode]
     await update.effective_message.reply_text(f"🔁 حالت تکرار: {label}")
@@ -824,13 +861,11 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     action = parts[1] if len(parts) > 1 else ""
     track = active_tracks.get(chat_id)
     if action == "queue":
-        await query.answer()
         pending = music_queue.list(chat_id)
         body = "📜 صف پخش خالی است." if not pending else "📜 صف پخش:\\n" + "\\n".join(f"{i}. {item.get('title') or item.get('query') or 'رسانهٔ تلگرام'}" for i, item in enumerate(pending[:20], 1))
         await query.message.reply_text(body)
         return
     if action == "skip":
-        await query.answer()
         async with _queue_lock(chat_id):
             if not active_tracks.get(chat_id):
                 await query.message.reply_text("ℹ️ آهنگی در حال پخش نیست.")
@@ -860,15 +895,11 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await voice_calls.resume(chat_id)
             track["paused"] = False
         elif action == "stop":
+            suppress_end_until[chat_id] = time.monotonic() + 2.5
             await voice_calls.leave_call(chat_id)
-            old_track = active_tracks.pop(chat_id, {})
-            old_path = old_track.get("file_path")
-            if old_path:
-                try:
-                    os.remove(old_path)
-                except OSError:
-                    pass
-            await query.edit_message_text("⏹ پخش متوقف شد.")
+            _cleanup_track(active_tracks.pop(chat_id, None))
+            cleared = music_queue.clear(chat_id)
+            await query.edit_message_text(f"⏹ پخش متوقف شد؛ {cleared} مورد صف پاک شد.")
             return
         elif action == "volume":
             delta = int(parts[2])
@@ -954,8 +985,8 @@ async def post_init(application: Application) -> None:
     if not await user_client.is_user_authorized():
         raise RuntimeError("SESSION_STRING معتبر نیست؛ نشست اکانت پخش باید دوباره ساخته شود.")
     voice_calls = PyTgCalls(user_client)
-    await voice_calls.start()
     voice_calls.on_update(pytgcalls_filters.stream_end())(_stream_end_handler)
+    await voice_calls.start()
     log.info("PULSE-MUSIC voice account connected; stream-end queue handler registered.")
 
 
