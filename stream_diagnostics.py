@@ -34,6 +34,8 @@ def inspect_local_media(path: str, *, timeout: float = 12.0) -> dict:
         "format": None,
         "duration": None,
         "streams": [],
+        "has_audio": False,
+        "has_video": False,
         "probe_stderr": "",
         "decode_exit": None,
         "decode_stderr": "",
@@ -79,6 +81,9 @@ def inspect_local_media(path: str, *, timeout: float = 12.0) -> dict:
                     }
                     for stream in metadata.get("streams", [])
                 ]
+                stream_types = {stream.get("codec_type") for stream in metadata.get("streams", [])}
+                result["has_audio"] = "audio" in stream_types
+                result["has_video"] = "video" in stream_types
             except (TypeError, ValueError):
                 result["probe_stderr"] = (result["probe_stderr"] + " | invalid ffprobe JSON")[:1200]
     except subprocess.TimeoutExpired:
@@ -119,10 +124,17 @@ def build_media_ffmpeg_parameters(
     respective stream-specific option groups.
     """
     safe_speed = max(0.5, min(2.0, float(speed)))
-    parts = ["--base", "--start", "-threads", "1"]
+    parts = ["--base", "-atstart", "-threads", "1"]
     if float(offset) > 0:
         parts.extend(["-ss", f"{float(offset):.2f}"])
-    parts.extend(["--audio", "--mid", "-af", f"atempo={safe_speed:.1f}"])
+    parts.extend(["--audio", "-atmid", "-af", f"atempo={safe_speed:.1f}"])
     if is_video:
-        parts.extend(["--video", "--mid", "-sws_flags", "fast_bilinear"])
+        parts.extend(["--video", "-atmid", "-sws_flags", "fast_bilinear"])
     return " ".join(parts)
+
+
+def media_stream_flags(*, is_video: bool, has_audio: bool = True) -> tuple[bool, bool]:
+    """Return (audio_required, video_required) for a PyTgCalls MediaStream."""
+    if is_video:
+        return bool(has_audio), True
+    return True, False
