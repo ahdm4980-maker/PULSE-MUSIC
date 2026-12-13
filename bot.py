@@ -39,12 +39,32 @@ for _logger_name in ("httpx", "httpcore", "telegram.request", "telegram.ext.ExtB
 
 # Sentry is enabled when SENTRY_DSN is configured in the hosting environment.
 # Keep the DSN out of the source code and Git history.
+def _redact_sensitive(value):
+    if isinstance(value, str):
+        value = re.sub(
+            r"(https?://api\\.telegram\\.org/bot)[^/\\s?]+",
+            r"\\1[REDACTED]",
+            value,
+        )
+        return re.sub(r"\\b[0-9]{6,}:[A-Za-z0-9_-]{20,}\\b", "[REDACTED]", value)
+    if isinstance(value, list):
+        return [_redact_sensitive(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact_sensitive(item) for key, item in value.items()}
+    return value
+
+
+def _redact_sentry_event(event, hint):
+    return _redact_sensitive(event)
+
+
 sentry_sdk.init(
     dsn=os.getenv("SENTRY_DSN") or None,
     environment=os.getenv("SENTRY_ENVIRONMENT", "production"),
     send_default_pii=False,
     traces_sample_rate=0.1,
     enable_logs=True,
+    before_send=_redact_sentry_event,
 )
 
 
