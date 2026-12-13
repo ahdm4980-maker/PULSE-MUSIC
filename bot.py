@@ -437,10 +437,13 @@ async def _advance_after_end(chat_id: int) -> None:
         _cleanup_track(current)
         mode = music_queue.get_repeat_mode(chat_id)
         if current and current.get("request"):
-            if mode == "track":
-                music_queue.add(chat_id, current["request"], front=True)
-            elif mode == "queue":
-                music_queue.add(chat_id, current["request"])
+            try:
+                if mode == "track":
+                    music_queue.add(chat_id, current["request"], front=True)
+                elif mode == "queue":
+                    music_queue.add(chat_id, current["request"])
+            except QueueFullError:
+                log.warning("Repeat skipped because queue is full for chat %s", chat_id)
         next_track = await _start_next_locked(chat_id)
         if next_track and telegram_bot is not None:
             try:
@@ -794,7 +797,7 @@ async def set_volume_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await message.reply_text(f"🔊 میزان صدا روی {volume}٪ تنظیم شد.")
     except Exception as exc:
         log.exception("Volume command failed for chat %s", chat.id)
-        await message.reply_text(f"❌ تنظیم صدا ناموفق بود.\nVolume change failed: {str(exc)[:300]}")
+        await message.reply_text(f"❌ تنظیم صدا ناموفق بود: {str(exc)[:300]}")
 
 
 async def voice_action(update: Update, context: ContextTypes.DEFAULT_TYPE, action: str) -> None:
@@ -828,13 +831,16 @@ async def voice_action(update: Update, context: ContextTypes.DEFAULT_TYPE, actio
                 reply = "▶️ پخش ادامه پیدا کرد."
             elif action == "leave":
                 if current and current.get("request"):
-                    music_queue.add(chat.id, current["request"], front=True)
+                    try:
+                        music_queue.add(chat.id, current["request"], front=True)
+                    except QueueFullError:
+                        log.warning("Could not preserve current track because queue is full in chat %s", chat.id)
                 suppress_end_until[chat.id] = time.monotonic() + 10.0
                 await voice_calls.leave_call(chat.id)
                 _cleanup_track(active_tracks.pop(chat.id, None))
                 reply = "👋 اکانت پخش از ویس‌چت خارج شد؛ صف حفظ شد."
             else:
-                suppress_end_until[chat.id] = time.monotonic() + 2.5
+                suppress_end_until[chat.id] = time.monotonic() + 10.0
                 await voice_calls.leave_call(chat.id)
                 _cleanup_track(active_tracks.pop(chat.id, None))
                 count = music_queue.clear(chat.id)
