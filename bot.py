@@ -323,6 +323,7 @@ async def do_play(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str
                 info["url"],
                 video_parameters=VideoQuality.SD_360p,
                 video_flags=MediaStream.Flags.REQUIRED,
+                ffmpeg_parameters="-atend -threads 1",
             )
             if is_video else MediaStream(info["url"])
         )
@@ -489,7 +490,7 @@ async def seek_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 track["url"],
                 video_parameters=VideoQuality.SD_360p,
                 video_flags=MediaStream.Flags.REQUIRED,
-                ffmpeg_parameters=ffmpeg_args,
+                ffmpeg_parameters=f"{ffmpeg_args} -atend -threads 1",
             )
         else:
             stream = MediaStream(track["url"], ffmpeg_parameters=ffmpeg_args)
@@ -644,7 +645,7 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     track["url"],
                     video_parameters=VideoQuality.SD_360p,
                     video_flags=MediaStream.Flags.REQUIRED,
-                    ffmpeg_parameters=ffmpeg_args,
+                    ffmpeg_parameters=f"{ffmpeg_args} -atend -threads 1",
                 )
             else:
                 stream = MediaStream(track["url"], ffmpeg_parameters=ffmpeg_args)
