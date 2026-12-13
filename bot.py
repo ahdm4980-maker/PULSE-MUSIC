@@ -947,16 +947,12 @@ async def seek_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await message.reply_text("ℹ️ زمان پخش در این جهت قابل جابه‌جایی نیست.")
             return
         track["offset"] = target
-        ffmpeg_args = f"-ss {target:.2f} -atend -af atempo={float(track.get('speed', 1.0)):.1f}"
-        if track.get("is_video"):
-            stream = MediaStream(
-                track["url"],
-                video_parameters=VideoParameters(width=480, height=854, frame_rate=15),
-                video_flags=MediaStream.Flags.REQUIRED,
-                ffmpeg_parameters=f"{ffmpeg_args} -atend -threads 1 -sws_flags fast_bilinear",
-            )
-        else:
-            stream = MediaStream(track["url"], ffmpeg_parameters=ffmpeg_args)
+        stream = _media_stream(
+            track["url"],
+            bool(track.get("is_video")),
+            offset=target,
+            speed=float(track.get("speed", 1.0)),
+        )
         suppress_end_until[chat.id] = time.monotonic() + 2.5
         await voice_calls.play(chat.id, stream)
         track["paused"] = False
