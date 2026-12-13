@@ -16,7 +16,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from pytgcalls import PyTgCalls
-from pytgcalls.types import MediaStream
+from pytgcalls.types import MediaStream, VideoQuality
 
 load_dotenv()
 logging.basicConfig(
@@ -190,7 +190,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
-async def do_play(update: Update, query: str, media_path: str | None = None, title_override: str | None = None) -> None:
+async def do_play(update: Update, query: str, media_path: str | None = None, title_override: str | None = None, is_video: bool = False) -> None:
     message = update.effective_message
     chat = update.effective_chat
     if not is_group(update):
@@ -207,8 +207,16 @@ async def do_play(update: Update, query: str, media_path: str | None = None, tit
         else:
             info = await asyncio.to_thread(extract_audio, query)
         lock = play_locks.setdefault(chat.id, asyncio.Lock())
+        stream = (
+            MediaStream(
+                info["url"],
+                video_parameters=VideoQuality.SD_360p,
+                video_flags=MediaStream.Flags.REQUIRED,
+            )
+            if is_video else MediaStream(info["url"])
+        )
         async with lock:
-            await voice_calls.play(chat.id, MediaStream(info["url"]))
+            await voice_calls.play(chat.id, stream)
         title = info.get("title") or query
         track = {
             "title": title,
@@ -219,6 +227,7 @@ async def do_play(update: Update, query: str, media_path: str | None = None, tit
             "speed": 1.0,
             "offset": 0,
             "muted": False,
+            "is_video": is_video,
         }
         old_track = active_tracks.get(chat.id, {})
         old_path = old_track.get("file_path")
@@ -256,10 +265,12 @@ async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     media = replied.audio or replied.video or replied.voice
+    is_video = replied.video is not None
     if not media and replied.document:
         mime = (replied.document.mime_type or "").lower()
         if mime.startswith(("audio/", "video/")):
             media = replied.document
+            is_video = mime.startswith("video/")
 
     if media:
         local_path = None
@@ -275,7 +286,7 @@ async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 or replied.caption
                 or "آهنگ ارسالی گروه"
             )
-            await do_play(update, "", media_path=local_path, title_override=title)
+            await do_play(update, "", media_path=local_path, title_override=title, is_video=is_video)
         except Exception as exc:
             if local_path:
                 try:
@@ -441,9 +452,16 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             position = max(0, min(position, max(0, duration - 1))) if duration else max(0, position)
             track["offset"] = position
             ffmpeg_args = f"-ss {position:.2f} -atend -af atempo={track['speed']:.1f}"
-            await voice_calls.play(chat_id, MediaStream(
-                track["url"], ffmpeg_parameters=ffmpeg_args
-            ))
+            if track.get("is_video"):
+                stream = MediaStream(
+                    track["url"],
+                    video_parameters=VideoQuality.SD_360p,
+                    video_flags=MediaStream.Flags.REQUIRED,
+                    ffmpeg_parameters=ffmpeg_args,
+                )
+            else:
+                stream = MediaStream(track["url"], ffmpeg_parameters=ffmpeg_args)
+            await voice_calls.play(chat_id, stream)
             track["paused"] = False
         elif action == "close":
             await query.edit_message_reply_markup(reply_markup=None)
