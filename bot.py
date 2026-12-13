@@ -718,6 +718,7 @@ async def seek_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             )
         else:
             stream = MediaStream(track["url"], ffmpeg_parameters=ffmpeg_args)
+        suppress_end_until[chat.id] = time.monotonic() + 2.5
         await voice_calls.play(chat.id, stream)
         track["paused"] = False
         direction_fa = "جلو" if forward else "عقب"
@@ -766,33 +767,49 @@ async def set_volume_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def voice_action(update: Update, context: ContextTypes.DEFAULT_TYPE, action: str) -> None:
     if not await require_player_access(update, context):
         return
-    message = update.effective_message
-    chat = update.effective_chat
+    message, chat = update.effective_message, update.effective_chat
     if not is_group(update):
         await message.reply_text("این فرمان فقط داخل گروه قابل استفاده است.")
         return
     try:
-        if action == "pause":
-            await voice_calls.pause(chat.id)
-            reply = "⏸ پخش مکث شد."
-        elif action == "resume":
-            await voice_calls.resume(chat.id)
-            reply = "▶️ پخش ادامه پیدا کرد."
-        else:
-            await voice_calls.leave_call(chat.id)
-            old_track = active_tracks.pop(chat.id, {})
-            old_path = old_track.get("file_path")
-            if old_path:
-                try:
-                    os.remove(old_path)
-                except OSError:
-                    pass
-            reply = "⏹ پخش متوقف شد و اکانت از ویس‌چت خارج شد."
+        async with _queue_lock(chat.id):
+            current = active_tracks.get(chat.id)
+            if action == "pause":
+                if not current:
+                    await message.reply_text("ℹ️ آهنگی در حال پخش نیست.")
+                    return
+                if not current.get("paused"):
+                    try:
+                        current["offset"] += float(await voice_calls.time(chat.id))
+                    except Exception:
+                        pass
+                await voice_calls.pause(chat.id)
+                current["paused"] = True
+                reply = "⏸ پخش مکث شد."
+            elif action == "resume":
+                if not current:
+                    await message.reply_text("ℹ️ آهنگی برای ادامه وجود ندارد. برای ادامه صف «ادامه صف» را بفرست.")
+                    return
+                await voice_calls.resume(chat.id)
+                current["paused"] = False
+                reply = "▶️ پخش ادامه پیدا کرد."
+            elif action == "leave":
+                if current and current.get("request"):
+                    music_queue.add(chat.id, current["request"], front=True)
+                suppress_end_until[chat.id] = time.monotonic() + 2.5
+                await voice_calls.leave_call(chat.id)
+                _cleanup_track(active_tracks.pop(chat.id, None))
+                reply = "👋 اکانت پخش از ویس‌چت خارج شد؛ صف حفظ شد."
+            else:
+                suppress_end_until[chat.id] = time.monotonic() + 2.5
+                await voice_calls.leave_call(chat.id)
+                _cleanup_track(active_tracks.pop(chat.id, None))
+                count = music_queue.clear(chat.id)
+                reply = f"⏹ پخش متوقف شد و {count} مورد صف پاک شد."
         await message.reply_text(reply)
     except Exception as exc:
-        log.exception("Voice command %s failed", action)
-        await message.reply_text(f"❌ اجرای فرمان ناموفق بود: {str(exc)[:500]}")
-
+        log.exception("Voice command %s failed for chat %s", action, chat.id)
+        await message.reply_text(f"❌ اجرای فرمان ناموفق بود: {str(exc)[:300]}")
 
 async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
@@ -806,6 +823,28 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     parts = (query.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
     track = active_tracks.get(chat_id)
+    if action == "queue":
+        await query.answer()
+        pending = music_queue.list(chat_id)
+        body = "📜 صف پخش خالی است." if not pending else "📜 صف پخش:\\n" + "\\n".join(f"{i}. {item.get('title') or item.get('query') or 'رسانهٔ تلگرام'}" for i, item in enumerate(pending[:20], 1))
+        await query.message.reply_text(body)
+        return
+    if action == "skip":
+        await query.answer()
+        async with _queue_lock(chat_id):
+            if not active_tracks.get(chat_id):
+                await query.message.reply_text("ℹ️ آهنگی در حال پخش نیست.")
+                return
+            old = active_tracks.get(chat_id)
+            next_track = await _start_next_locked(chat_id)
+            if next_track:
+                await query.message.reply_text(f"⏭ آهنگ بعدی: {next_track['title']}")
+            else:
+                active_tracks.pop(chat_id, None)
+                _cleanup_track(old)
+                await voice_calls.leave_call(chat_id)
+                await query.message.reply_text("⏹ صف خالی شد.")
+        return
     if not track:
         await query.edit_message_text("ℹ️ پخشی برای کنترل وجود ندارد.")
         return
@@ -873,6 +912,7 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 )
             else:
                 stream = MediaStream(track["url"], ffmpeg_parameters=ffmpeg_args)
+            suppress_end_until[chat_id] = time.monotonic() + 2.5
             await voice_calls.play(chat_id, stream)
             track["paused"] = False
         elif action == "close":
@@ -907,14 +947,16 @@ async def leave(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def post_init(application: Application) -> None:
-    global user_client, voice_calls
+    global user_client, voice_calls, telegram_bot
+    telegram_bot = application.bot
     user_client = TelegramClient(StringSession(SESSION_STRING), int(API_ID), API_HASH)
     await user_client.connect()
     if not await user_client.is_user_authorized():
         raise RuntimeError("SESSION_STRING معتبر نیست؛ نشست اکانت پخش باید دوباره ساخته شود.")
     voice_calls = PyTgCalls(user_client)
     await voice_calls.start()
-    log.info("PULSE-MUSIC voice account connected.")
+    voice_calls.on_update(pytgcalls_filters.stream_end())(_stream_end_handler)
+    log.info("PULSE-MUSIC voice account connected; stream-end queue handler registered.")
 
 
 async def post_shutdown(application: Application) -> None:
@@ -930,7 +972,7 @@ async def post_shutdown(application: Application) -> None:
 def main() -> None:
     validate_config()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
-    app.add_handler(CallbackQueryHandler(playback_callback, pattern=r"^pulse:(pause|resume|stop|refresh|close|mute|volume:-?\d+|seek:-?\d+|speed:-?\d+(?:\.\d+)?)$"))
+    app.add_handler(CallbackQueryHandler(playback_callback, pattern=r"^pulse:(pause|resume|stop|refresh|close|mute|skip|queue|volume:-?\d+|seek:-?\d+|speed:-?\d+(?:\.\d+)?)$"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*ترفیع\s+موزیک\s*$"), promote_music))
@@ -944,6 +986,13 @@ def main() -> None:
     app.add_handler(CommandHandler("resume", resume))
     app.add_handler(CommandHandler("stop", stop))
     app.add_handler(CommandHandler("leave", leave))
+    app.add_handler(CommandHandler("queue", queue_command))
+    app.add_handler(CommandHandler("skip", skip_command))
+    app.add_handler(CommandHandler("clear", clear_queue_command))
+    app.add_handler(CommandHandler("shuffle", shuffle_command))
+    app.add_handler(CommandHandler("repeat", repeat_command))
+    app.add_handler(CommandHandler("next", resume_queue_command))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, persian_text_command))
     load_player_admins()
     log.info("Starting PULSE-MUSIC polling bot.")
     app.run_polling(drop_pending_updates=True)
