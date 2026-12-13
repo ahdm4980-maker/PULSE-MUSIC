@@ -711,7 +711,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["play", "p"], play))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*پخش\s*$"), play_word))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*صدا\s*[0-9۰-۹٠-٩]{1,3}\s*$"), set_volume_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*(?:جلو|پرش\s+جلو|عقب|پرش\s+عقب|front(?:\s+jump)?|back(?:\s+jump)?)\s+[0-9۰-۹٠-٩]{1,6}\s*$", flags=re.IGNORECASE), seek_command))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"(?i)^\s*(?:جلو|پرش\s+جلو|عقب|پرش\s+عقب|front(?:\s+jump)?|back(?:\s+jump)?)\s+[0-9۰-۹٠-٩]{1,6}\s*$"), seek_command))
     app.add_handler(CommandHandler("pause", pause))
     app.add_handler(CommandHandler("resume", resume))
     app.add_handler(CommandHandler("stop", stop))
