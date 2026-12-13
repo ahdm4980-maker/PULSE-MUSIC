@@ -99,7 +99,7 @@ async def panel_text(chat_id: int, track: dict[str, Any]) -> str:
         timing = f"زمان پخش: {format_time(elapsed)}"
     state = "⏸ مکث شده" if track.get("paused") else "🟢 در حال پخش"
     return (
-        f"🎵 **{track['title']}**\n"
+        f"🎵 {track['title']}\n"
         f"{timing}\n"
         f"{state}  •  🔊 {track.get('volume', 100)}٪  •  "
         f"سرعت {track.get('speed', 1.0):.1f}x"
@@ -194,7 +194,6 @@ async def do_play(update: Update, query: str) -> None:
         await status.edit_text(
             await panel_text(chat.id, track),
             reply_markup=playback_panel(track),
-            parse_mode="Markdown",
         )
     except Exception as exc:
         log.exception("Playback failed for chat %s", chat.id)
