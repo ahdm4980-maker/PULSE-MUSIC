@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import json
 import os
 import re
 from typing import Any
@@ -45,6 +46,111 @@ user_client: TelegramClient | None = None
 voice_calls: PyTgCalls | None = None
 play_locks: dict[int, asyncio.Lock] = {}
 active_tracks: dict[int, dict[str, Any]] = {}
+PLAYER_ADMINS_FILE = os.getenv("PLAYER_ADMINS_FILE", "player_admins.json")
+player_admins: dict[str, set[int]] = {}
+
+
+def load_player_admins() -> None:
+    global player_admins
+    try:
+        with open(PLAYER_ADMINS_FILE, "r", encoding="utf-8") as file:
+            raw = json.load(file)
+        player_admins = {
+            str(chat_id): {int(user_id) for user_id in user_ids}
+            for chat_id, user_ids in raw.items()
+            if isinstance(user_ids, list)
+        }
+    except FileNotFoundError:
+        player_admins = {}
+    except Exception:
+        log.exception("Could not load player admins; starting with an empty list")
+        player_admins = {}
+
+
+def save_player_admins() -> None:
+    temporary = PLAYER_ADMINS_FILE + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as file:
+        json.dump({chat_id: sorted(ids) for chat_id, ids in player_admins.items()}, file, ensure_ascii=False)
+    os.replace(temporary, PLAYER_ADMINS_FILE)
+
+
+async def is_group_owner(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> bool:
+    try:
+        member = await context.bot.get_chat_member(chat_id, user_id)
+        return member.status == "creator"
+    except Exception:
+        log.exception("Could not verify group owner %s in chat %s", user_id, chat_id)
+        return False
+
+
+async def has_player_access(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int | None = None) -> bool:
+    chat = update.effective_chat
+    actor = user_id or (update.effective_user.id if update.effective_user else 0)
+    if not chat or not is_group(update):
+        return False
+    if OWNER_ID and actor == OWNER_ID:
+        return True
+    if await is_group_owner(context, chat.id, actor):
+        return True
+    return actor in player_admins.get(str(chat.id), set())
+
+
+async def require_player_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if await has_player_access(update, context):
+        return True
+    message = update.effective_message
+    if message:
+        await message.reply_text("⛔ فقط مالک گروه، سازنده ربات و مدیران پلیر اجازه کنترل موزیک را دارند.")
+    return False
+
+
+async def manage_player_admin(update: Update, context: ContextTypes.DEFAULT_TYPE, promote: bool) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    actor = update.effective_user
+    if not message or not chat or not is_group(update):
+        if message:
+            await message.reply_text("این دستور فقط داخل گروه قابل استفاده است.")
+        return
+    allowed = bool(actor and OWNER_ID and actor.id == OWNER_ID)
+    if not allowed and actor:
+        allowed = await is_group_owner(context, chat.id, actor.id)
+    if not allowed:
+        await message.reply_text("⛔ فقط سازنده ربات یا مالک همین گروه اجازه اجرای این دستور را دارد.")
+        return
+    replied = message.reply_to_message
+    target = replied.from_user if replied else None
+    if not target:
+        await message.reply_text("برای این دستور باید روی پیام خودِ شخص ریپلای کنی.")
+        return
+    if target.is_bot:
+        await message.reply_text("حساب‌های رباتی نمی‌توانند مدیر پلیر شوند.")
+        return
+    admins = player_admins.setdefault(str(chat.id), set())
+    if promote:
+        if target.id in admins:
+            await message.reply_text(f"ℹ️ {target.full_name} از قبل مدیر پلیر است.")
+            return
+        admins.add(target.id)
+        result = f"✅ کاربر {target.full_name} به لیست مدیران پلیر افزوده شد."
+    else:
+        if target.id not in admins:
+            await message.reply_text(f"ℹ️ {target.full_name} مدیر پلیر نیست.")
+            return
+        admins.remove(target.id)
+        result = f"✅ دسترسی مدیریت پلیر از {target.full_name} گرفته شد."
+    if not admins:
+        player_admins.pop(str(chat.id), None)
+    save_player_admins()
+    await message.reply_text(result)
+
+
+async def promote_music(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await manage_player_admin(update, context, True)
+
+
+async def demote_music(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await manage_player_admin(update, context, False)
 
 
 def format_time(seconds: float) -> str:
@@ -190,7 +296,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
-async def do_play(update: Update, query: str, media_path: str | None = None, title_override: str | None = None, is_video: bool = False) -> None:
+async def do_play(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str, media_path: str | None = None, title_override: str | None = None, is_video: bool = False) -> None:
+    if not await require_player_access(update, context):
+        return
     message = update.effective_message
     chat = update.effective_chat
     if not is_group(update):
@@ -258,6 +366,8 @@ async def do_play(update: Update, query: str, media_path: str | None = None, tit
 
 
 async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_player_access(update, context):
+        return
     message = update.effective_message
     replied = message.reply_to_message if message else None
     if not replied:
@@ -286,7 +396,7 @@ async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYP
                 or replied.caption
                 or "آهنگ ارسالی گروه"
             )
-            await do_play(update, "", media_path=local_path, title_override=title, is_video=is_video)
+            await do_play(update, context, "", media_path=local_path, title_override=title, is_video=is_video)
         except Exception as exc:
             if local_path:
                 try:
@@ -299,7 +409,7 @@ async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYP
 
     replied_text = (replied.text or replied.caption or "").strip()
     if replied_text:
-        await do_play(update, replied_text)
+        await do_play(update, context, replied_text)
     else:
         await message.reply_text("پیام ریپلای‌شده فایل صوتی، ویدیو یا لینک قابل پخشی ندارد.")
 
@@ -309,7 +419,7 @@ async def music(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not query and update.effective_message.reply_to_message:
         await play_replied_message(update, context)
     else:
-        await do_play(update, query)
+        await do_play(update, context, query)
 
 
 async def play(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -330,6 +440,8 @@ def normalize_digits(value: str) -> str:
 
 
 async def set_volume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_player_access(update, context):
+        return
     message = update.effective_message
     chat = update.effective_chat
     match = re.fullmatch(r"\s*صدا\s*([0-9۰-۹٠-٩]{1,3})\s*", message.text or "")
@@ -359,7 +471,9 @@ async def set_volume_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await message.reply_text(f"❌ تنظیم صدا ناموفق بود.\nVolume change failed: {str(exc)[:300]}")
 
 
-async def voice_action(update: Update, action: str) -> None:
+async def voice_action(update: Update, context: ContextTypes.DEFAULT_TYPE, action: str) -> None:
+    if not await require_player_access(update, context):
+        return
     message = update.effective_message
     chat = update.effective_chat
     if not is_group(update):
@@ -391,6 +505,9 @@ async def voice_action(update: Update, action: str) -> None:
 async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if query is None or query.message is None:
+        return
+    if not await has_player_access(update, context, query.from_user.id):
+        await query.answer("⛔ فقط مالک گروه، سازنده ربات و مدیران پلیر اجازه کنترل دارند.", show_alert=True)
         return
     await query.answer()
     chat_id = query.message.chat.id
@@ -482,19 +599,19 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await voice_action(update, "pause")
+    await voice_action(update, context, "pause")
 
 
 async def resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await voice_action(update, "resume")
+    await voice_action(update, context, "resume")
 
 
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await voice_action(update, "stop")
+    await voice_action(update, context, "stop")
 
 
 async def leave(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await voice_action(update, "leave")
+    await voice_action(update, context, "leave")
 
 
 async def post_init(application: Application) -> None:
@@ -524,6 +641,8 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(playback_callback, pattern=r"^pulse:(pause|resume|stop|refresh|close|mute|volume:-?\d+|seek:-?\d+|speed:-?\d+(?:\.\d+)?)$"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*ترفیع\s+موزیک\s*$"), promote_music))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*عزل\s+موزیک\s*$"), demote_music))
     app.add_handler(CommandHandler(["music", "m"], music))
     app.add_handler(CommandHandler(["play", "p"], play))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\s*پخش\s*$"), play_word))
@@ -532,6 +651,7 @@ def main() -> None:
     app.add_handler(CommandHandler("resume", resume))
     app.add_handler(CommandHandler("stop", stop))
     app.add_handler(CommandHandler("leave", leave))
+    load_player_admins()
     log.info("Starting PULSE-MUSIC polling bot.")
     app.run_polling(drop_pending_updates=True)
 
