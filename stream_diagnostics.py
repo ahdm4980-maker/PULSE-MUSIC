@@ -103,3 +103,26 @@ def inspect_local_media(path: str, *, timeout: float = 12.0) -> dict:
         result["decode_stderr"] = f"ffmpeg execution failed: {type(exc).__name__}: {exc}"
 
     return result
+
+
+
+def build_media_ffmpeg_parameters(
+    *,
+    is_video: bool,
+    offset: float = 0,
+    speed: float = 1.0,
+) -> str:
+    """Build correctly scoped FFmpeg options for PyTgCalls 3.0.1.
+
+    Input options (thread count and seek position) belong before -i.
+    Audio filters and video scaler options belong after -i in their
+    respective stream-specific option groups.
+    """
+    safe_speed = max(0.5, min(2.0, float(speed)))
+    parts = ["--base", "--start", "-threads", "1"]
+    if float(offset) > 0:
+        parts.extend(["-ss", f"{float(offset):.2f}"])
+    parts.extend(["--audio", "--mid", "-af", f"atempo={safe_speed:.1f}"])
+    if is_video:
+        parts.extend(["--video", "--mid", "-sws_flags", "fast_bilinear"])
+    return " ".join(parts)
