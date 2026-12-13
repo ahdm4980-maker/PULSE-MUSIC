@@ -5,13 +5,14 @@ import logging
 import os
 import re
 from typing import Any
+import tempfile
 
 import yt_dlp
 from dotenv import load_dotenv
 import sentry_sdk
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from pytgcalls import PyTgCalls
@@ -188,19 +189,22 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
-async def do_play(update: Update, query: str) -> None:
+async def do_play(update: Update, query: str, media_path: str | None = None, title_override: str | None = None) -> None:
     message = update.effective_message
     chat = update.effective_chat
     if not is_group(update):
         await message.reply_text("این فرمان را داخل گروه دارای Voice Chat اجرا کن.")
         return
-    if not query:
-        await message.reply_text("نام آهنگ یا لینک را بعد از فرمان بنویس.")
+    if not query and not media_path:
+        await message.reply_text("نام آهنگ یا لینک را بنویس، یا روی پیام آهنگ ریپلای کن و «پخش» بفرست.")
         return
 
-    status = await message.reply_text("🔎 در حال پیدا کردن آهنگ و آماده‌سازی پخش…")
+    status = await message.reply_text("🔎 در حال آماده‌سازی آهنگ برای پخش…")
     try:
-        info = await asyncio.to_thread(extract_audio, query)
+        if media_path:
+            info = {"url": media_path, "title": title_override or "آهنگ ارسالی گروه", "duration": 0}
+        else:
+            info = await asyncio.to_thread(extract_audio, query)
         lock = play_locks.setdefault(chat.id, asyncio.Lock())
         async with lock:
             await voice_calls.play(chat.id, MediaStream(info["url"]))
@@ -215,12 +219,26 @@ async def do_play(update: Update, query: str) -> None:
             "offset": 0,
             "muted": False,
         }
+        old_track = active_tracks.get(chat.id, {})
+        old_path = old_track.get("file_path")
+        if old_path and old_path != media_path:
+            try:
+                os.remove(old_path)
+            except OSError:
+                pass
+        if media_path:
+            track["file_path"] = media_path
         active_tracks[chat.id] = track
         await status.edit_text(
             await panel_text(chat.id, track),
             reply_markup=playback_panel(track),
         )
     except Exception as exc:
+        if media_path:
+            try:
+                os.remove(media_path)
+            except OSError:
+                pass
         log.exception("Playback failed for chat %s", chat.id)
         await status.edit_text(
             "❌ پخش شروع نشد. بررسی کن اکانت پخش‌کننده عضو گروه باشد، "
@@ -229,12 +247,69 @@ async def do_play(update: Update, query: str) -> None:
         )
 
 
+async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    replied = message.reply_to_message if message else None
+    if not replied:
+        await message.reply_text("برای پخش مستقیم، روی پیام آهنگ ریپلای کن و «پخش» یا /play بفرست.")
+        return
+
+    media = replied.audio or replied.video or replied.voice
+    if not media and replied.document:
+        mime = (replied.document.mime_type or "").lower()
+        if mime.startswith(("audio/", "video/")):
+            media = replied.document
+
+    if media:
+        local_path = None
+        try:
+            suffix = os.path.splitext(getattr(media, "file_name", "") or "")[1]
+            fd, local_path = tempfile.mkstemp(prefix="pulse_track_", suffix=suffix or ".media")
+            os.close(fd)
+            telegram_file = await media.get_file()
+            await telegram_file.download_to_drive(custom_path=local_path)
+            title = (
+                getattr(media, "title", None)
+                or getattr(media, "file_name", None)
+                or replied.caption
+                or "آهنگ ارسالی گروه"
+            )
+            await do_play(update, "", media_path=local_path, title_override=title)
+        except Exception as exc:
+            if local_path:
+                try:
+                    os.remove(local_path)
+                except OSError:
+                    pass
+            log.exception("Could not prepare replied Telegram media")
+            await message.reply_text(f"❌ دریافت فایل برای پخش ناموفق بود: {str(exc)[:300]}")
+        return
+
+    replied_text = (replied.text or replied.caption or "").strip()
+    if replied_text:
+        await do_play(update, replied_text)
+    else:
+        await message.reply_text("پیام ریپلای‌شده فایل صوتی، ویدیو یا لینک قابل پخشی ندارد.")
+
+
 async def music(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await do_play(update, " ".join(context.args).strip())
+    query = " ".join(context.args).strip()
+    if not query and update.effective_message.reply_to_message:
+        await play_replied_message(update, context)
+    else:
+        await do_play(update, query)
 
 
 async def play(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await do_play(update, " ".join(context.args).strip())
+    query = " ".join(context.args).strip()
+    if not query and update.effective_message.reply_to_message:
+        await play_replied_message(update, context)
+    else:
+        await do_play(update, query)
+
+
+async def play_word(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await play_replied_message(update, context)
 
 
 async def voice_action(update: Update, action: str) -> None:
@@ -252,6 +327,13 @@ async def voice_action(update: Update, action: str) -> None:
             reply = "▶️ پخش ادامه پیدا کرد."
         else:
             await voice_calls.leave_call(chat.id)
+            old_track = active_tracks.pop(chat.id, {})
+            old_path = old_track.get("file_path")
+            if old_path:
+                try:
+                    os.remove(old_path)
+                except OSError:
+                    pass
             reply = "⏹ پخش متوقف شد و اکانت از ویس‌چت خارج شد."
         await message.reply_text(reply)
     except Exception as exc:
@@ -284,7 +366,13 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             track["paused"] = False
         elif action == "stop":
             await voice_calls.leave_call(chat_id)
-            active_tracks.pop(chat_id, None)
+            old_track = active_tracks.pop(chat_id, {})
+            old_path = old_track.get("file_path")
+            if old_path:
+                try:
+                    os.remove(old_path)
+                except OSError:
+                    pass
             await query.edit_message_text("⏹ پخش متوقف شد.")
             return
         elif action == "volume":
@@ -381,6 +469,7 @@ def main() -> None:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler(["music", "m"], music))
     app.add_handler(CommandHandler(["play", "p"], play))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.Regex(r"^\\s*پخش\\s*$"), play_word))
     app.add_handler(CommandHandler("pause", pause))
     app.add_handler(CommandHandler("resume", resume))
     app.add_handler(CommandHandler("stop", stop))
