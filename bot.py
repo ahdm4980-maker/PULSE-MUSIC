@@ -470,6 +470,20 @@ async def _stream_end_handler(_: PyTgCalls, update: StreamEnded) -> None:
     await _advance_after_end(chat_id)
 
 
+async def now_playing_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await require_player_access(update, context):
+        return
+    chat_id = update.effective_chat.id
+    track = active_tracks.get(chat_id)
+    if not track:
+        await update.effective_message.reply_text("ℹ️ اکنون آهنگی در حال پخش نیست.")
+        return
+    await update.effective_message.reply_text(
+        await panel_text(chat_id, track),
+        reply_markup=playback_panel(track),
+    )
+
+
 async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_player_access(update, context):
         return
@@ -584,6 +598,8 @@ async def persian_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await voice_action(update, context, "leave")
     elif text in {"بعدی", "رد", "آهنگ بعدی", "اهنگ بعدی"}:
         await skip_command(update, context)
+    elif text in {"الان چی پخش میشه", "آهنگ فعلی", "در حال پخش"}:
+        await now_playing_command(update, context)
     elif text in {"صف", "صف پخش", "لیست پخش"}:
         await queue_command(update, context)
     elif text in {"پاک کردن صف", "خالی کردن صف"}:
@@ -1020,6 +1036,7 @@ def main() -> None:
     app.add_handler(CommandHandler("stop", stop))
     app.add_handler(CommandHandler("leave", leave))
     app.add_handler(CommandHandler("queue", queue_command))
+    app.add_handler(CommandHandler(["np", "nowplaying"], now_playing_command))
     app.add_handler(CommandHandler("skip", skip_command))
     app.add_handler(CommandHandler("clear", clear_queue_command))
     app.add_handler(CommandHandler("shuffle", shuffle_command))
