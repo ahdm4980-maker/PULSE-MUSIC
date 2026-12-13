@@ -7,6 +7,7 @@ import os
 import re
 from typing import Any
 import tempfile
+import time
 
 import yt_dlp
 from dotenv import load_dotenv
@@ -16,8 +17,11 @@ from telegram.constants import ChatType
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 from telethon import TelegramClient
 from telethon.sessions import StringSession
+
+from music_queue import MusicQueueStore, QueueFullError
 from pytgcalls import PyTgCalls
-from pytgcalls.types import MediaStream
+from pytgcalls import filters as pytgcalls_filters
+from pytgcalls.types import MediaStream, StreamEnded
 from pytgcalls.types.raw import VideoParameters
 
 load_dotenv()
@@ -28,7 +32,10 @@ logging.basicConfig(
 log = logging.getLogger("pulse-music")
 
 # Temporarily expose FFmpeg video-conversion diagnostics from PyTgCalls.
-logging.getLogger("ffmpeg").setLevel(logging.DEBUG)
+logging.getLogger("ffmpeg").setLevel(logging.INFO)
+# HTTPX INFO messages contain full Telegram API URLs, including bot credentials.
+for _logger_name in ("httpx", "httpcore", "telegram.request", "telegram.ext.ExtBot"):
+    logging.getLogger(_logger_name).setLevel(logging.WARNING)
 
 # Sentry is enabled when SENTRY_DSN is configured in the hosting environment.
 # Keep the DSN out of the source code and Git history.
@@ -52,6 +59,10 @@ play_locks: dict[int, asyncio.Lock] = {}
 active_tracks: dict[int, dict[str, Any]] = {}
 PLAYER_ADMINS_FILE = os.getenv("PLAYER_ADMINS_FILE", "player_admins.json")
 player_admins: dict[str, set[int]] = {}
+music_queue = MusicQueueStore(os.getenv("MUSIC_QUEUE_DB", "music_queue.sqlite3"))
+queue_locks: dict[int, asyncio.Lock] = {}
+telegram_bot = None
+suppress_end_until: dict[int, float] = {}
 
 
 def load_player_admins() -> None:
@@ -176,6 +187,7 @@ def playback_panel(track: dict[str, Any]) -> InlineKeyboardMarkup:
             InlineKeyboardButton("⏩ ۳۰ ثانیه", callback_data="pulse:seek:30"),
         ],
         [toggle, InlineKeyboardButton("⏹ توقف", callback_data="pulse:stop")],
+        [InlineKeyboardButton("⏭ آهنگ بعدی", callback_data="pulse:skip"), InlineKeyboardButton("📜 صف پخش", callback_data="pulse:queue")],
         [
             InlineKeyboardButton("➖ ۵", callback_data="pulse:volume:-5"),
             InlineKeyboardButton(f"🔊 {volume}٪", callback_data="pulse:refresh"),
