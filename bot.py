@@ -461,7 +461,7 @@ async def _stream_end_handler(_: PyTgCalls, update: StreamEnded) -> None:
     if now < suppress_end_until.get(chat_id, 0):
         return
     # Video streams may emit separate audio/video end updates for one track.
-    if now - last_stream_end_at.get(chat_id, 0.0) < 1.0:
+    if now - last_stream_end_at.get(chat_id, 0.0) < 3.0:
         return
     last_stream_end_at[chat_id] = now
     await _advance_after_end(chat_id)
@@ -759,11 +759,7 @@ async def seek_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await voice_calls.play(chat.id, stream)
         track["paused"] = False
         direction_fa = "جلو" if forward else "عقب"
-        direction_en = "forward" if forward else "backward"
-        await message.reply_text(
-            f"⏩ پخش {actual} ثانیه به {direction_fa} رفت.\n"
-            f"⏩ Playback jumped {actual} seconds {direction_en}."
-        )
+        await message.reply_text(f"⏩ پخش {actual} ثانیه به {direction_fa} رفت.")
     except Exception as exc:
         log.exception("Seek command failed for chat %s", chat.id)
         await message.reply_text(f"❌ جابه‌جایی زمان پخش ناموفق بود: {str(exc)[:300]}")
@@ -782,7 +778,10 @@ async def set_volume_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if volume > 200:
         return
     if not is_group(update):
-        await message.reply_text("این فرمان فقط داخل گروه قابل استفاده است.\nThis command is only available in groups.")
+        await message.reply_text("این فرمان فقط داخل گروه قابل استفاده است.")
+        return
+    if chat.id not in active_tracks:
+        await message.reply_text("ℹ️ آهنگی در حال پخش نیست.")
         return
     try:
         await voice_calls.change_volume_call(chat.id, volume)
@@ -792,10 +791,7 @@ async def set_volume_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
             track["muted"] = volume == 0
             if volume > 0:
                 track["last_volume"] = volume
-        await message.reply_text(
-            f"🔊 میزان صدا روی {volume}٪ تنظیم شد.\n"
-            f"🔊 Volume set to {volume}%."
-        )
+        await message.reply_text(f"🔊 میزان صدا روی {volume}٪ تنظیم شد.")
     except Exception as exc:
         log.exception("Volume command failed for chat %s", chat.id)
         await message.reply_text(f"❌ تنظیم صدا ناموفق بود.\nVolume change failed: {str(exc)[:300]}")
@@ -833,7 +829,7 @@ async def voice_action(update: Update, context: ContextTypes.DEFAULT_TYPE, actio
             elif action == "leave":
                 if current and current.get("request"):
                     music_queue.add(chat.id, current["request"], front=True)
-                suppress_end_until[chat.id] = time.monotonic() + 2.5
+                suppress_end_until[chat.id] = time.monotonic() + 10.0
                 await voice_calls.leave_call(chat.id)
                 _cleanup_track(active_tracks.pop(chat.id, None))
                 reply = "👋 اکانت پخش از ویس‌چت خارج شد؛ صف حفظ شد."
@@ -862,7 +858,7 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     track = active_tracks.get(chat_id)
     if action == "queue":
         pending = music_queue.list(chat_id)
-        body = "📜 صف پخش خالی است." if not pending else "📜 صف پخش:\\n" + "\\n".join(f"{i}. {item.get('title') or item.get('query') or 'رسانهٔ تلگرام'}" for i, item in enumerate(pending[:20], 1))
+        body = "📜 صف پخش خالی است." if not pending else "📜 صف پخش:\n" + "\n".join(f"{i}. {item.get('title') or item.get('query') or 'رسانهٔ تلگرام'}" for i, item in enumerate(pending[:20], 1))
         await query.message.reply_text(body)
         return
     if action == "skip":
@@ -895,7 +891,7 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await voice_calls.resume(chat_id)
             track["paused"] = False
         elif action == "stop":
-            suppress_end_until[chat_id] = time.monotonic() + 2.5
+            suppress_end_until[chat_id] = time.monotonic() + 10.0
             await voice_calls.leave_call(chat_id)
             _cleanup_track(active_tracks.pop(chat_id, None))
             cleared = music_queue.clear(chat_id)
