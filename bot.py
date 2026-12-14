@@ -491,6 +491,7 @@ def _media_stream(
 
 async def _prepare_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any]:
     """Resolve and validate media without starting playback; safe to prefetch."""
+    prepare_started = time.monotonic()
     file_path = None
     try:
         if request.get("kind") == "telegram":
@@ -615,6 +616,11 @@ async def _prepare_request(chat_id: int, request: dict[str, Any]) -> dict[str, A
             title = info.get("title") or request["query"]
             duration = int(info.get("duration") or 0)
         source_label = stream_source_label(url, local_file=bool(file_path))
+        log.info(
+            "Media preparation complete: chat=%s request_id=%s kind=%s elapsed=%.3fs source=%s",
+            chat_id, request.get("_request_id"), request.get("kind"),
+            time.monotonic() - prepare_started, source_label,
+        )
         return {
             "url": url,
             "title": title,
@@ -748,6 +754,7 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
         bool(request.get("is_video")), bool(request.get("has_audio", True)), duration,
     )
     active_tracks[chat_id] = track
+    stream_start_started = time.monotonic()
     try:
         await voice_calls.play(
             chat_id,
@@ -777,7 +784,11 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
     _cleanup_track(old_track)
     if track.get("startup_failed"):
         return track
-    log.info("PyTgCalls accepted voice stream: chat=%s source=%s", chat_id, source_label)
+    log.info(
+        "PyTgCalls accepted voice stream: chat=%s request_id=%s source=%s start_elapsed=%.3fs",
+        chat_id, request.get("_request_id"), source_label,
+        time.monotonic() - stream_start_started,
+    )
     _schedule_prefetch(chat_id)
     return track
 
