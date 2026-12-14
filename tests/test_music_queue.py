@@ -63,6 +63,32 @@ class MusicQueueStoreTests(unittest.TestCase):
         with self.assertRaises(QueueFullError):
             self.queue.add(-1001, request("overflow"))
 
+    def test_discard_startup_retries_preserves_normal_queue_items(self) -> None:
+        retry = request("failed")
+        retry["_startup_retry"] = True
+        self.queue.add(-1001, retry, front=True)
+        self.queue.add(-1001, request("normal"))
+        self.assertEqual(self.queue.discard_startup_retries(-1001), 1)
+        self.assertEqual([item["title"] for item in self.queue.list(-1001)], ["normal"])
+
+    def test_discard_legacy_head_telegram_only_removes_untraceable_head(self) -> None:
+        legacy = request("old Telegram retry")
+        legacy["kind"] = "telegram"
+        legacy["file_id"] = "test-file-id"
+        self.queue.add(-1001, legacy)
+        self.queue.add(-1001, request("normal"))
+        self.assertTrue(self.queue.discard_legacy_head_telegram(-1001))
+        self.assertEqual([item["title"] for item in self.queue.list(-1001)], ["normal"])
+
+    def test_legacy_head_with_message_id_is_preserved(self) -> None:
+        current = request("traceable Telegram item")
+        current["kind"] = "telegram"
+        current["file_id"] = "test-file-id"
+        current["message_id"] = 12345
+        self.queue.add(-1001, current)
+        self.assertFalse(self.queue.discard_legacy_head_telegram(-1001))
+        self.assertEqual(self.queue.peek(-1001)["message_id"], 12345)
+
     def test_shuffle_preserves_items(self) -> None:
         titles = ["one", "two", "three", "four"]
         for title in titles:
