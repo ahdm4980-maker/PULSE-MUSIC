@@ -491,8 +491,8 @@ def _media_stream(
     )
 
 
-async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any]:
-    """Resolve a saved request only when it reaches the head of the queue."""
+async def _prepare_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any]:
+    """Resolve and validate media without starting playback; safe to prefetch."""
     file_path = None
     try:
         if request.get("kind") == "telegram":
@@ -558,8 +558,6 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
                     raise ValueError(
                         "این پیام به‌عنوان فایل صوتی دریافت شد، اما فایل دانلودشده فقط تصویر دارد و ترک صدا ندارد."
                     )
-                # Telegram's media label and MIME type are hints only. The downloaded
-                # container's actual streams decide whether this is audio or video.
                 request["is_video"] = detected_type == "video"
                 request["media_type"] = detected_type
                 probed_duration = diagnostic.get("duration")
@@ -574,8 +572,6 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
                         chat_id, request.get("media_type", "video"),
                     )
             else:
-                # If probing is unavailable, retain Telegram's media metadata as a
-                # fallback; never infer silence from a failed probe.
                 request.setdefault("has_audio", True)
                 log.warning(
                     "Telegram media probe unavailable; using Telegram metadata hints: chat=%s media_type=%s video_hint=%s",
@@ -620,68 +616,160 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
             request["video_frame_rate"] = info.get("fps")
             title = info.get("title") or request["query"]
             duration = int(info.get("duration") or 0)
-
-        old_track = active_tracks.get(chat_id)
-        if old_track:
-            suppress_end_until[chat_id] = time.monotonic() + 2.5
-        started_at = time.monotonic()
         source_label = stream_source_label(url, local_file=bool(file_path))
-        track = {
-            "title": title, "url": url, "duration": duration,
-            "paused": False, "volume": 100, "speed": 1.0, "offset": 0,
-            "muted": False, "is_video": bool(request.get("is_video")),
-            "has_audio": bool(request.get("has_audio", True)),
-            "media_type": request.get("media_type", "video" if request.get("is_video") else "audio"),
-            "file_path": file_path, "request": request,
-            "requester": request.get("requester", "ناشناس"),
-            "started_at": started_at, "source_label": source_label,
-            "startup_pending": True, "startup_failed": False,
-            "panel_message_id": None,
+        return {
+            "url": url,
+            "title": title,
+            "duration": duration,
+            "file_path": file_path,
+            "source_label": source_label,
         }
-        log.info(
-            "Submitting voice stream: chat=%s message_id=%s kind=%s media_class=%s media_type=%s source=%s video=%s has_audio=%s duration=%s",
-            chat_id, request.get("message_id"), request.get("kind", "query"),
-            request.get("media_class"), request.get("media_type"), source_label,
-            bool(request.get("is_video")), bool(request.get("has_audio", True)), duration,
-        )
-        # Register the pending track before play() so a very early StreamEnded
-        # event can be classified instead of being mistaken for normal completion.
-        active_tracks[chat_id] = track
-        try:
-            await voice_calls.play(
-                chat_id,
-                _media_stream(
-                    url,
-                    bool(request.get("is_video")),
-                    has_audio=bool(request.get("has_audio", True)),
-                    video_width=request.get("video_width"),
-                    video_height=request.get("video_height"),
-                    video_frame_rate=request.get("video_frame_rate"),
-                ),
-            )
-        except Exception:
-            if active_tracks.get(chat_id) is track:
-                if old_track is not None:
-                    active_tracks[chat_id] = old_track
-                else:
-                    active_tracks.pop(chat_id, None)
-            log.exception(
-                "PyTgCalls rejected voice stream: chat=%s kind=%s source=%s",
-                chat_id, request.get("kind", "query"), source_label,
-            )
-            if file_path:
-                _cleanup_track({"file_path": file_path})
-            raise
-        track["startup_pending"] = False
-        _cleanup_track(old_track)
-        if track.get("startup_failed"):
-            return track
-        log.info("PyTgCalls accepted voice stream: chat=%s source=%s", chat_id, source_label)
-        return track
-    except Exception:
+    except BaseException:
         if file_path:
             _cleanup_track({"file_path": file_path})
         raise
+
+
+async def _prefetch_worker(chat_id: int, request: dict[str, Any]) -> None:
+    request_id = str(request.get("_request_id") or "")
+    try:
+        prepared = await _prepare_request(chat_id, request)
+        previous = prefetched_media.pop(chat_id, None)
+        if previous:
+            _cleanup_track(previous[1])
+        prefetched_media[chat_id] = (request_id, prepared)
+        log.info(
+            "Next track prefetched: chat=%s request_id=%s kind=%s",
+            chat_id, request_id, request.get("kind"),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("Next track prefetch failed: chat=%s request_id=%s", chat_id, request_id)
+    finally:
+        current = asyncio.current_task()
+        entry = prefetch_tasks.get(chat_id)
+        if entry and entry[1] is current:
+            prefetch_tasks.pop(chat_id, None)
+
+
+def _schedule_prefetch(chat_id: int) -> None:
+    """Prepare the next queue item in the background while the current track plays."""
+    if not active_tracks.get(chat_id):
+        return
+    request = music_queue.peek(chat_id)
+    if not request:
+        return
+    request_id = str(request.get("_request_id") or "")
+    if not request_id:
+        return
+    cached = prefetched_media.get(chat_id)
+    if cached and cached[0] == request_id:
+        return
+    running = prefetch_tasks.get(chat_id)
+    if running:
+        if running[0] == request_id:
+            return
+        return
+    if cached:
+        prefetched_media.pop(chat_id, None)
+        _cleanup_track(cached[1])
+    task = asyncio.create_task(_prefetch_worker(chat_id, request))
+    prefetch_tasks[chat_id] = (request_id, task)
+
+
+def _discard_prefetch(chat_id: int) -> None:
+    running = prefetch_tasks.pop(chat_id, None)
+    if running:
+        running[1].cancel()
+    cached = prefetched_media.pop(chat_id, None)
+    if cached:
+        _cleanup_track(cached[1])
+
+
+async def _take_prefetched_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any] | None:
+    request_id = str(request.get("_request_id") or "")
+    if not request_id:
+        return None
+    running = prefetch_tasks.get(chat_id)
+    if running and running[0] == request_id:
+        await running[1]
+    cached = prefetched_media.get(chat_id)
+    if not cached:
+        return None
+    if cached[0] == request_id:
+        prefetched_media.pop(chat_id, None)
+        return cached[1]
+    prefetched_media.pop(chat_id, None)
+    _cleanup_track(cached[1])
+    return None
+
+
+async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any]:
+    """Start a request, consuming a prefetched source when available."""
+    prepared = await _take_prefetched_request(chat_id, request)
+    if prepared is None:
+        prepared = await _prepare_request(chat_id, request)
+    file_path = prepared.get("file_path")
+    url = prepared["url"]
+    title = prepared["title"]
+    duration = int(prepared.get("duration") or 0)
+    source_label = prepared["source_label"]
+    old_track = active_tracks.get(chat_id)
+    if old_track:
+        suppress_end_until[chat_id] = time.monotonic() + 2.5
+    started_at = time.monotonic()
+    track = {
+        "title": title, "url": url, "duration": duration,
+        "paused": False, "volume": 100, "speed": 1.0, "offset": 0,
+        "muted": False, "is_video": bool(request.get("is_video")),
+        "has_audio": bool(request.get("has_audio", True)),
+        "media_type": request.get("media_type", "video" if request.get("is_video") else "audio"),
+        "file_path": file_path, "request": request,
+        "requester": request.get("requester", "ناشناس"),
+        "started_at": started_at, "source_label": source_label,
+        "startup_pending": True, "startup_failed": False,
+        "panel_message_id": None,
+    }
+    log.info(
+        "Submitting voice stream: chat=%s message_id=%s kind=%s media_class=%s media_type=%s source=%s video=%s has_audio=%s duration=%s",
+        chat_id, request.get("message_id"), request.get("kind", "query"),
+        request.get("media_class"), request.get("media_type"), source_label,
+        bool(request.get("is_video")), bool(request.get("has_audio", True)), duration,
+    )
+    active_tracks[chat_id] = track
+    try:
+        await voice_calls.play(
+            chat_id,
+            _media_stream(
+                url,
+                bool(request.get("is_video")),
+                has_audio=bool(request.get("has_audio", True)),
+                video_width=request.get("video_width"),
+                video_height=request.get("video_height"),
+                video_frame_rate=request.get("video_frame_rate"),
+            ),
+        )
+    except Exception:
+        if active_tracks.get(chat_id) is track:
+            if old_track is not None:
+                active_tracks[chat_id] = old_track
+            else:
+                active_tracks.pop(chat_id, None)
+        log.exception(
+            "PyTgCalls rejected voice stream: chat=%s kind=%s source=%s",
+            chat_id, request.get("kind", "query"), source_label,
+        )
+        if file_path:
+            _cleanup_track({"file_path": file_path})
+        raise
+    track["startup_pending"] = False
+    _cleanup_track(old_track)
+    if track.get("startup_failed"):
+        return track
+    log.info("PyTgCalls accepted voice stream: chat=%s source=%s", chat_id, source_label)
+    _schedule_prefetch(chat_id)
+    return track
 
 
 async def _start_next_locked(chat_id: int) -> dict[str, Any] | None:
