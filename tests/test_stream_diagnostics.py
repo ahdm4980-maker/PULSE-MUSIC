@@ -4,7 +4,7 @@ import unittest
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-from stream_diagnostics import build_media_ffmpeg_parameters, classify_media_streams, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label
+from stream_diagnostics import build_media_ffmpeg_parameters, classify_media_streams, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label, video_output_parameters
 
 
 class StreamDiagnosticsTests(unittest.TestCase):
@@ -53,6 +53,18 @@ class StreamDiagnosticsTests(unittest.TestCase):
         self.assertIn("--audio -atmid -af atempo=0.9", command)
         self.assertIn("--video -atmid -sws_flags fast_bilinear", command)
 
+    def test_video_output_parameters_preserve_portrait_720p_at_30fps(self):
+        self.assertEqual(video_output_parameters(720, 1280, "30000/1001"), (720, 1280, 30))
+
+    def test_video_output_parameters_preserve_landscape_720p_at_30fps(self):
+        self.assertEqual(video_output_parameters(1280, 720, "30/1"), (1280, 720, 30))
+
+    def test_video_output_parameters_cap_high_frame_rate(self):
+        self.assertEqual(video_output_parameters(1920, 1080, "60/1"), (1280, 720, 30))
+
+    def test_video_output_parameters_fallback_for_missing_metadata(self):
+        self.assertEqual(video_output_parameters(None, None, None), (720, 720, 30))
+
     def test_stream_flags_for_audio_only_media(self):
         self.assertEqual(media_stream_flags(is_video=False, has_audio=True), (True, False))
 
@@ -71,7 +83,7 @@ class StreamDiagnosticsTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as media:
             probe_output = json.dumps({
                 "format": {"format_name": "mov,mp4", "duration": "12.5"},
-                "streams": [{"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000"}],
+                "streams": [{"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000", "avg_frame_rate": "0/0"}],
             })
             with patch("stream_diagnostics.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
                 "stream_diagnostics.subprocess.run",
