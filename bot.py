@@ -21,7 +21,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 from music_queue import MusicQueueStore, QueueFullError
-from stream_diagnostics import build_media_ffmpeg_parameters, classify_media_streams, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label
+from stream_diagnostics import build_media_ffmpeg_parameters, classify_media_streams, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label, video_output_parameters
 from pytgcalls import PyTgCalls
 from pytgcalls import filters as pytgcalls_filters
 from pytgcalls.types import MediaStream, StreamEnded
@@ -434,6 +434,9 @@ def _media_stream(
     offset: float = 0,
     speed: float = 1.0,
     has_audio: bool = True,
+    video_width: int | None = None,
+    video_height: int | None = None,
+    video_frame_rate: str | int | float | None = None,
 ) -> MediaStream:
     ffmpeg_args = build_media_ffmpeg_parameters(
         is_video=is_video,
@@ -447,10 +450,22 @@ def _media_stream(
     audio_flag = MediaStream.Flags.REQUIRED if audio_required else MediaStream.Flags.IGNORE
     video_flag = MediaStream.Flags.REQUIRED if video_required else MediaStream.Flags.IGNORE
     if is_video:
+        output_width, output_height, output_fps = video_output_parameters(
+            video_width, video_height, video_frame_rate,
+        )
+        log.info(
+            "Video stream parameters: source=%sx%s source_fps=%s output_limit=%sx%s output_fps=%s",
+            video_width, video_height, video_frame_rate,
+            output_width, output_height, output_fps,
+        )
         return MediaStream(
             url,
             audio_flags=audio_flag,
-            video_parameters=VideoParameters(width=480, height=854, frame_rate=15),
+            video_parameters=VideoParameters(
+                width=output_width,
+                height=output_height,
+                frame_rate=output_fps,
+            ),
             video_flags=video_flag,
             ffmpeg_parameters=ffmpeg_args,
         )
@@ -494,6 +509,19 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
                     downloaded_size,
                 )
             diagnostic = await asyncio.to_thread(inspect_local_media, file_path)
+            video_stream = next(
+                (
+                    stream for stream in diagnostic.get("streams", [])
+                    if stream.get("codec_type") == "video"
+                ),
+                {},
+            )
+            request["video_width"] = video_stream.get("width")
+            request["video_height"] = video_stream.get("height")
+            request["video_frame_rate"] = (
+                video_stream.get("avg_frame_rate")
+                or video_stream.get("r_frame_rate")
+            )
             if diagnostic.get("probe_exit") == 0:
                 request["has_audio"] = bool(diagnostic.get("has_audio"))
                 request["has_video"] = bool(diagnostic.get("has_video"))
@@ -609,6 +637,9 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
                     url,
                     bool(request.get("is_video")),
                     has_audio=bool(request.get("has_audio", True)),
+                    video_width=request.get("video_width"),
+                    video_height=request.get("video_height"),
+                    video_frame_rate=request.get("video_frame_rate"),
                 ),
             )
         except Exception:
