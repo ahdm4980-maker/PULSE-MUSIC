@@ -961,6 +961,7 @@ async def skip_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def clear_queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_player_access(update, context):
         return
+    _discard_prefetch(update.effective_chat.id)
     count = music_queue.clear(update.effective_chat.id)
     await update.effective_message.reply_text(f"🧹 {count} آهنگ از صف انتظار پاک شد.")
 
@@ -968,7 +969,10 @@ async def clear_queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def shuffle_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_player_access(update, context):
         return
-    count = music_queue.shuffle(update.effective_chat.id)
+    chat_id = update.effective_chat.id
+    _discard_prefetch(chat_id)
+    count = music_queue.shuffle(chat_id)
+    _schedule_prefetch(chat_id)
     await update.effective_message.reply_text(f"🔀 ترتیب {count} آهنگ صف به‌صورت تصادفی تغییر کرد.")
 
 
@@ -1071,6 +1075,7 @@ async def do_play(
         return
     requester, requester_id = _requester(update)
     request = {
+        "_request_id": uuid.uuid4().hex,
         "kind": "telegram" if media_file_id else "query",
         "query": query,
         "file_id": media_file_id,
@@ -1111,6 +1116,7 @@ async def do_play(
             (pending_before[0].get("title") if pending_before else None),
         )
         if is_active:
+            _schedule_prefetch(chat.id)
             await status.edit_text(f"➕ به صف اضافه شد (جایگاه {position}).\n🎵 {request['title']}")
             return
         track = await _start_next_locked(chat.id)
@@ -1509,6 +1515,12 @@ async def post_init(application: Application) -> None:
 
 
 async def post_shutdown(application: Application) -> None:
+    for _, task in list(prefetch_tasks.values()):
+        task.cancel()
+    if prefetch_tasks:
+        await asyncio.gather(*(task for _, task in prefetch_tasks.values()), return_exceptions=True)
+    for chat_id in list(prefetched_media):
+        _discard_prefetch(chat_id)
     if voice_calls is not None:
         try:
             await voice_calls.stop()
