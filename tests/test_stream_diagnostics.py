@@ -4,7 +4,7 @@ import unittest
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-from stream_diagnostics import build_media_ffmpeg_parameters, classify_media_streams, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label
+from stream_diagnostics import build_media_ffmpeg_parameters, classify_media_streams, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label, video_output_parameters
 
 
 class StreamDiagnosticsTests(unittest.TestCase):
@@ -53,6 +53,18 @@ class StreamDiagnosticsTests(unittest.TestCase):
         self.assertIn("--audio -atmid -af atempo=0.9", command)
         self.assertIn("--video -atmid -sws_flags fast_bilinear", command)
 
+    def test_video_output_parameters_preserve_portrait_720p_at_30fps(self):
+        self.assertEqual(video_output_parameters(720, 1280, "30000/1001"), (720, 1280, 30))
+
+    def test_video_output_parameters_preserve_landscape_720p_at_30fps(self):
+        self.assertEqual(video_output_parameters(1280, 720, "30/1"), (1280, 720, 30))
+
+    def test_video_output_parameters_cap_high_frame_rate(self):
+        self.assertEqual(video_output_parameters(1920, 1080, "60/1"), (1280, 720, 30))
+
+    def test_video_output_parameters_fallback_for_missing_metadata(self):
+        self.assertEqual(video_output_parameters(None, None, None), (720, 720, 30))
+
     def test_stream_flags_for_audio_only_media(self):
         self.assertEqual(media_stream_flags(is_video=False, has_audio=True), (True, False))
 
@@ -71,7 +83,7 @@ class StreamDiagnosticsTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as media:
             probe_output = json.dumps({
                 "format": {"format_name": "mov,mp4", "duration": "12.5"},
-                "streams": [{"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000"}],
+                "streams": [{"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000", "avg_frame_rate": "0/0"}],
             })
             with patch("stream_diagnostics.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
                 "stream_diagnostics.subprocess.run",
@@ -87,6 +99,30 @@ class StreamDiagnosticsTests(unittest.TestCase):
         self.assertEqual(result["streams"][0]["codec_name"], "aac")
         self.assertTrue(result["has_audio"])
         self.assertFalse(result["has_video"])
+
+    def test_local_media_probe_captures_video_frame_rate(self):
+        with tempfile.NamedTemporaryFile() as media:
+            probe_output = json.dumps({
+                "format": {"format_name": "mov,mp4", "duration": "22.5"},
+                "streams": [{
+                    "codec_type": "video", "codec_name": "h264",
+                    "width": 720, "height": 1280,
+                    "avg_frame_rate": "30/1", "r_frame_rate": "30/1",
+                    "pix_fmt": "yuv420p",
+                }],
+            })
+            with patch("stream_diagnostics.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
+                "stream_diagnostics.subprocess.run",
+                side_effect=[
+                    CompletedProcess([], 0, stdout=probe_output, stderr=""),
+                    CompletedProcess([], 0, stdout="", stderr=""),
+                ],
+            ):
+                result = inspect_local_media(media.name)
+        self.assertEqual(result["streams"][0]["width"], 720)
+        self.assertEqual(result["streams"][0]["height"], 1280)
+        self.assertEqual(result["streams"][0]["avg_frame_rate"], "30/1")
+        self.assertEqual(result["streams"][0]["pix_fmt"], "yuv420p")
 
     def test_local_media_probe_detects_silent_animation(self):
         with tempfile.NamedTemporaryFile() as media:
