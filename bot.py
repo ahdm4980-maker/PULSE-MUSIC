@@ -1235,6 +1235,13 @@ def normalize_digits(value: str) -> str:
 
 
 async def seek_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    if chat:
+        async with _queue_lock(chat.id):
+            await _seek_command_impl(update, context)
+
+
+async def _seek_command_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_player_access(update, context):
         return
     message = update.effective_message
@@ -1293,6 +1300,13 @@ async def seek_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def set_volume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    if chat:
+        async with _queue_lock(chat.id):
+            await _set_volume_command_impl(update, context)
+
+
+async def _set_volume_command_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_player_access(update, context):
         return
     message = update.effective_message
