@@ -10,6 +10,7 @@ import tempfile
 import time
 import shutil
 import subprocess
+import uuid
 
 import yt_dlp
 from dotenv import load_dotenv
@@ -37,7 +38,7 @@ log = logging.getLogger("pulse-music")
 # Expose media-pipeline diagnostics without enabling verbose packet-level logging.
 # PyTgCalls 3.0.1 derives its FFmpeg subprocess verbosity from this logger level:
 # DEBUG enables FFmpeg info output so stream-time failures are visible in host logs.
-logging.getLogger("ffmpeg").setLevel(logging.DEBUG)
+logging.getLogger("ffmpeg").setLevel(logging.WARNING)
 for _logger_name in ("pytgcalls", "ntgcalls", "av"):
     logging.getLogger(_logger_name).setLevel(logging.INFO)
 # HTTPX INFO messages contain full Telegram API URLs, including bot credentials.
@@ -108,6 +109,10 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0") or 0)
 user_client: TelegramClient | None = None
 voice_calls: PyTgCalls | None = None
 play_locks: dict[int, asyncio.Lock] = {}
+player_access_cache: dict[tuple[int, int], tuple[bool, float]] = {}
+PLAYER_ACCESS_CACHE_SECONDS = 45.0
+prefetched_media: dict[int, tuple[str, dict[str, Any]]] = {}
+prefetch_tasks: dict[int, tuple[str, asyncio.Task]] = {}
 active_tracks: dict[int, dict[str, Any]] = {}
 PLAYER_ADMINS_FILE = os.getenv("PLAYER_ADMINS_FILE", "player_admins.json")
 player_admins: dict[str, set[int]] = {}
@@ -148,11 +153,20 @@ def save_player_admins() -> None:
 
 
 async def is_group_owner(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> bool:
+    key = (chat_id, user_id)
+    now = time.monotonic()
+    cached = player_access_cache.get(key)
+    if cached and cached[1] > now:
+        return cached[0]
     try:
         member = await context.bot.get_chat_member(chat_id, user_id)
-        return member.status == "creator"
+        is_owner = member.status == "creator"
+        player_access_cache[key] = (is_owner, now + PLAYER_ACCESS_CACHE_SECONDS)
+        return is_owner
     except Exception:
-        log.exception("Could not verify group owner %s in chat %s", user_id, chat_id)
+        log.warning("Could not verify group owner status for chat=%s user=%s", chat_id, user_id)
+        # A short negative cache prevents repeated slow Telegram API calls on denied commands.
+        player_access_cache[key] = (False, now + 5.0)
         return False
 
 
@@ -163,9 +177,9 @@ async def has_player_access(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         return False
     if OWNER_ID and actor == OWNER_ID:
         return True
-    if await is_group_owner(context, chat.id, actor):
+    if actor in player_admins.get(str(chat.id), set()):
         return True
-    return actor in player_admins.get(str(chat.id), set())
+    return await is_group_owner(context, chat.id, actor)
 
 
 async def require_player_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -1418,7 +1432,7 @@ async def post_shutdown(application: Application) -> None:
 
 def main() -> None:
     validate_config()
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
+    app = Application.builder().token(BOT_TOKEN).concurrent_updates(16).post_init(post_init).post_shutdown(post_shutdown).build()
     app.add_handler(CallbackQueryHandler(playback_callback, pattern=r"^pulse:(pause|resume|stop|refresh|close|mute|skip|queue|volume:-?\d+|seek:-?\d+|speed:-?\d+(?:\.\d+)?)$"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
