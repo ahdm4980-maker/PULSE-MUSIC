@@ -601,6 +601,9 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
             url = info["url"]
             request["has_audio"] = bool(info.get("pulse_has_audio", True))
             request["has_video"] = bool(info.get("pulse_has_video", request.get("is_video")))
+            request["video_width"] = info.get("width")
+            request["video_height"] = info.get("height")
+            request["video_frame_rate"] = info.get("fps")
             title = info.get("title") or request["query"]
             duration = int(info.get("duration") or 0)
 
