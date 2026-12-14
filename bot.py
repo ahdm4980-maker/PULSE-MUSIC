@@ -35,9 +35,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("pulse-music")
 
-# Expose media-pipeline diagnostics without enabling verbose packet-level logging.
-# PyTgCalls 3.0.1 derives its FFmpeg subprocess verbosity from this logger level:
-# DEBUG enables FFmpeg info output so stream-time failures are visible in host logs.
+# Suppress FFmpeg's frequent per-frame progress output; keep PyTgCalls/NTgCalls warnings and errors.
 logging.getLogger("ffmpeg").setLevel(logging.WARNING)
 for _logger_name in ("pytgcalls", "ntgcalls", "av"):
     logging.getLogger(_logger_name).setLevel(logging.INFO)
@@ -973,8 +971,10 @@ async def skip_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def clear_queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_player_access(update, context):
         return
-    _discard_prefetch(update.effective_chat.id)
-    count = music_queue.clear(update.effective_chat.id)
+    chat_id = update.effective_chat.id
+    async with _queue_lock(chat_id):
+        _discard_prefetch(chat_id)
+        count = music_queue.clear(chat_id)
     await update.effective_message.reply_text(f"🧹 {count} آهنگ از صف انتظار پاک شد.")
 
 
@@ -982,9 +982,10 @@ async def shuffle_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not await require_player_access(update, context):
         return
     chat_id = update.effective_chat.id
-    _discard_prefetch(chat_id)
-    count = music_queue.shuffle(chat_id)
-    _schedule_prefetch(chat_id)
+    async with _queue_lock(chat_id):
+        _discard_prefetch(chat_id)
+        count = music_queue.shuffle(chat_id)
+        _schedule_prefetch(chat_id)
     await update.effective_message.reply_text(f"🔀 ترتیب {count} آهنگ صف به‌صورت تصادفی تغییر کرد.")
 
 
@@ -1393,6 +1394,7 @@ async def voice_action(update: Update, context: ContextTypes.DEFAULT_TYPE, actio
                 suppress_end_until[chat.id] = time.monotonic() + 10.0
                 await voice_calls.leave_call(chat.id)
                 _cleanup_track(active_tracks.pop(chat.id, None))
+                _discard_prefetch(chat.id)
                 count = music_queue.clear(chat.id)
                 reply = f"⏹ پخش متوقف شد و {count} مورد صف پاک شد."
         await message.reply_text(reply)
@@ -1458,6 +1460,7 @@ async def _playback_callback_impl(update: Update, context: ContextTypes.DEFAULT_
             suppress_end_until[chat_id] = time.monotonic() + 10.0
             await voice_calls.leave_call(chat_id)
             _cleanup_track(active_tracks.pop(chat_id, None))
+            _discard_prefetch(chat_id)
             cleared = music_queue.clear(chat_id)
             await query.edit_message_text(f"⏹ پخش متوقف شد؛ {cleared} مورد صف پاک شد.")
             return
