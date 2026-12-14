@@ -100,6 +100,30 @@ class StreamDiagnosticsTests(unittest.TestCase):
         self.assertTrue(result["has_audio"])
         self.assertFalse(result["has_video"])
 
+    def test_local_media_probe_captures_video_frame_rate(self):
+        with tempfile.NamedTemporaryFile() as media:
+            probe_output = json.dumps({
+                "format": {"format_name": "mov,mp4", "duration": "22.5"},
+                "streams": [{
+                    "codec_type": "video", "codec_name": "h264",
+                    "width": 720, "height": 1280,
+                    "avg_frame_rate": "30/1", "r_frame_rate": "30/1",
+                    "pix_fmt": "yuv420p",
+                }],
+            })
+            with patch("stream_diagnostics.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
+                "stream_diagnostics.subprocess.run",
+                side_effect=[
+                    CompletedProcess([], 0, stdout=probe_output, stderr=""),
+                    CompletedProcess([], 0, stdout="", stderr=""),
+                ],
+            ):
+                result = inspect_local_media(media.name)
+        self.assertEqual(result["streams"][0]["width"], 720)
+        self.assertEqual(result["streams"][0]["height"], 1280)
+        self.assertEqual(result["streams"][0]["avg_frame_rate"], "30/1")
+        self.assertEqual(result["streams"][0]["pix_fmt"], "yuv420p")
+
     def test_local_media_probe_detects_silent_animation(self):
         with tempfile.NamedTemporaryFile() as media:
             probe_output = json.dumps({
