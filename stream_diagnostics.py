@@ -66,7 +66,7 @@ def inspect_local_media(path: str, *, timeout: float = 12.0) -> dict:
         probe = subprocess.run(
             [
                 ffprobe, "-v", "error", "-show_entries",
-                "format=format_name,duration:stream=codec_type,codec_name,width,height,sample_rate,channels",
+                "format=format_name,duration:stream=codec_type,codec_name,width,height,sample_rate,channels,avg_frame_rate,r_frame_rate,pix_fmt",
                 "-of", "json", path,
             ],
             capture_output=True,
@@ -85,7 +85,7 @@ def inspect_local_media(path: str, *, timeout: float = 12.0) -> dict:
                 result["streams"] = [
                     {
                         key: stream.get(key)
-                        for key in ("codec_type", "codec_name", "width", "height", "sample_rate", "channels")
+                        for key in ("codec_type", "codec_name", "width", "height", "sample_rate", "channels", "avg_frame_rate", "r_frame_rate", "pix_fmt")
                         if stream.get(key) is not None
                     }
                     for stream in metadata.get("streams", [])
@@ -140,6 +140,47 @@ def build_media_ffmpeg_parameters(
     if is_video:
         parts.extend(["--video", "-atmid", "-sws_flags", "fast_bilinear"])
     return " ".join(parts)
+
+
+def video_output_parameters(
+    source_width: int | None,
+    source_height: int | None,
+    source_frame_rate: str | int | float | None,
+) -> tuple[int, int, int]:
+    """Choose portrait/landscape output limits and preserve source FPS up to 30.
+
+    Telegram group-call video is capped at 720p/30fps. The limits are
+    orientation-aware so portrait media can use 720x1280 and landscape media
+    can use 1280x720 without forcing one orientation into the other.
+    """
+    try:
+        width = int(source_width or 0)
+        height = int(source_height or 0)
+    except (TypeError, ValueError):
+        width, height = 0, 0
+
+    if width and height and width > height:
+        max_width, max_height = 1280, 720
+    elif width and height and height > width:
+        max_width, max_height = 720, 1280
+    else:
+        max_width, max_height = 720, 720
+
+    try:
+        rate_text = str(source_frame_rate or "").strip()
+        if "/" in rate_text:
+            numerator, denominator = rate_text.split("/", 1)
+            denominator_value = float(denominator)
+            frame_rate = float(numerator) / denominator_value if denominator_value else 30.0
+        else:
+            frame_rate = float(rate_text) if rate_text else 30.0
+    except (TypeError, ValueError, ZeroDivisionError):
+        frame_rate = 30.0
+
+    if frame_rate <= 0:
+        frame_rate = 30.0
+    frame_rate = max(1, min(30, round(frame_rate)))
+    return max_width, max_height, frame_rate
 
 
 def media_stream_flags(*, is_video: bool, has_audio: bool = True) -> tuple[bool, bool]:
