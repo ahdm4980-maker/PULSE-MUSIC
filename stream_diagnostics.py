@@ -13,6 +13,15 @@ def is_startup_stream_end(started_at: float, ended_at: float, grace_seconds: flo
     return elapsed < max(0.0, float(grace_seconds))
 
 
+def classify_media_streams(*, has_audio: bool, has_video: bool) -> str | None:
+    """Classify downloaded media from its actual streams, not Telegram MIME hints."""
+    if has_video:
+        return "video"
+    if has_audio:
+        return "audio"
+    return None
+
+
 def stream_source_label(url: str, *, local_file: bool = False) -> str:
     """Return a safe source label without query strings, paths, or credentials."""
     if local_file:
