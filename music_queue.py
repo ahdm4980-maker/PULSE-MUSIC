@@ -63,6 +63,8 @@ class MusicQueueStore:
         # Keep only safe, durable request metadata.
         allowed = {
             "kind", "query", "file_id", "title", "duration", "is_video",
+            "media_type", "has_audio", "has_video", "message_id", "media_class",
+            "mime_type", "file_size", "file_name", "_startup_retry",
             "requester", "requester_id",
         }
         clean = {key: track.get(key) for key in allowed if key in track}
@@ -88,6 +90,43 @@ class MusicQueueStore:
                 (chat_id, position, self._encode(track)),
             )
             return count + 1
+
+    def discard_startup_retries(self, chat_id: int) -> int:
+        """Remove requests previously requeued only because stream startup failed."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT id, payload FROM music_queue WHERE chat_id=? ORDER BY position, id",
+                (chat_id,),
+            ).fetchall()
+            retry_ids = [
+                row_id for row_id, payload in rows
+                if json.loads(payload).get("_startup_retry")
+            ]
+            if retry_ids:
+                db.executemany("DELETE FROM music_queue WHERE id=?", [(row_id,) for row_id in retry_ids])
+            return len(retry_ids)
+
+    def discard_legacy_head_telegram(self, chat_id: int) -> bool:
+        """Drop one pre-diagnostics Telegram head item that cannot be correlated to a message.
+
+        Older releases persisted failed Telegram retries without a retry marker or
+        source message ID. When a user submits a new direct Telegram file while idle,
+        that unidentifiable head item is the known stale-retry compatibility case.
+        """
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT id, payload FROM music_queue WHERE chat_id=? ORDER BY position, id LIMIT 1",
+                (chat_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            payload = json.loads(row[1])
+            if payload.get("kind") != "telegram" or payload.get("message_id"):
+                return False
+            db.execute("DELETE FROM music_queue WHERE id=?", (row[0],))
+            return True
 
     def pop_next(self, chat_id: int) -> dict[str, Any] | None:
         with self._connect() as db:

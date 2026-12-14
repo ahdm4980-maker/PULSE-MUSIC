@@ -472,7 +472,27 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
             fd, file_path = tempfile.mkstemp(prefix="pulse_track_", suffix=".media")
             os.close(fd)
             tg_file = await telegram_bot.get_file(request["file_id"])
+            log.info(
+                "Telegram download starting: chat=%s message_id=%s media_class=%s media_type=%s mime=%s declared_size=%s telegram_file_size=%s duration_hint=%s",
+                chat_id, request.get("message_id"), request.get("media_class"),
+                request.get("media_type"), request.get("mime_type"),
+                request.get("file_size"), getattr(tg_file, "file_size", None),
+                request.get("duration"),
+            )
             await tg_file.download_to_drive(custom_path=file_path)
+            downloaded_size = os.path.getsize(file_path)
+            telegram_size = getattr(tg_file, "file_size", None)
+            if telegram_size and downloaded_size != telegram_size:
+                log.error(
+                    "Telegram download size mismatch: chat=%s message_id=%s expected=%s actual=%s",
+                    chat_id, request.get("message_id"), telegram_size, downloaded_size,
+                )
+            else:
+                log.info(
+                    "Telegram download complete: chat=%s message_id=%s expected=%s actual=%s",
+                    chat_id, request.get("message_id"), telegram_size or request.get("file_size"),
+                    downloaded_size,
+                )
             diagnostic = await asyncio.to_thread(inspect_local_media, file_path)
             if diagnostic.get("probe_exit") == 0:
                 request["has_audio"] = bool(diagnostic.get("has_audio"))
@@ -483,6 +503,19 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
                 )
                 if detected_type is None:
                     raise ValueError("فایل تلگرام هیچ ترک صوتی یا تصویری قابل پخشی ندارد.")
+                if (
+                    request.get("media_type") == "audio"
+                    and detected_type == "video"
+                    and not request["has_audio"]
+                ):
+                    log.error(
+                        "Telegram media type mismatch: chat=%s message_id=%s declared=audio actual=video-only duration=%s size=%s",
+                        chat_id, request.get("message_id"), diagnostic.get("duration"),
+                        diagnostic.get("size_bytes"),
+                    )
+                    raise ValueError(
+                        "این پیام به‌عنوان فایل صوتی دریافت شد، اما فایل دانلودشده فقط تصویر دارد و ترک صدا ندارد."
+                    )
                 # Telegram's media label and MIME type are hints only. The downloaded
                 # container's actual streams decide whether this is audio or video.
                 request["is_video"] = detected_type == "video"
@@ -509,9 +542,11 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
             diagnostic["probe_stderr"] = str(diagnostic.get("probe_stderr") or "").replace(file_path, "[temporary-media]")
             diagnostic["decode_stderr"] = str(diagnostic.get("decode_stderr") or "").replace(file_path, "[temporary-media]")
             log.info(
-                "Local media probe: chat=%s size=%s format=%s duration=%s has_audio=%s has_video=%s streams=%s probe_exit=%s decode_exit=%s tools_available=%s",
-                chat_id, diagnostic.get("size_bytes"), diagnostic.get("format"),
-                diagnostic.get("duration"), diagnostic.get("has_audio"), diagnostic.get("has_video"),
+                "Local media probe: chat=%s message_id=%s media_class=%s declared_type=%s mime=%s declared_size=%s actual_size=%s format=%s duration=%s has_audio=%s has_video=%s streams=%s probe_exit=%s decode_exit=%s tools_available=%s",
+                chat_id, request.get("message_id"), request.get("media_class"),
+                request.get("media_type"), request.get("mime_type"), request.get("file_size"),
+                diagnostic.get("size_bytes"), diagnostic.get("format"), diagnostic.get("duration"),
+                diagnostic.get("has_audio"), diagnostic.get("has_video"),
                 json.dumps(diagnostic.get("streams", []), ensure_ascii=False),
                 diagnostic.get("probe_exit"), diagnostic.get("decode_exit"), diagnostic.get("available"),
             )
@@ -559,9 +594,10 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
             "panel_message_id": None,
         }
         log.info(
-            "Submitting voice stream: chat=%s kind=%s source=%s video=%s duration=%s",
-            chat_id, request.get("kind", "query"), source_label,
-            bool(request.get("is_video")), duration,
+            "Submitting voice stream: chat=%s message_id=%s kind=%s media_class=%s media_type=%s source=%s video=%s has_audio=%s duration=%s",
+            chat_id, request.get("message_id"), request.get("kind", "query"),
+            request.get("media_class"), request.get("media_type"), source_label,
+            bool(request.get("is_video")), bool(request.get("has_audio", True)), duration,
         )
         # Register the pending track before play() so a very early StreamEnded
         # event can be classified instead of being mistaken for normal completion.
@@ -602,6 +638,16 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
 
 async def _start_next_locked(chat_id: int) -> dict[str, Any] | None:
     while True:
+        pending_head = music_queue.peek(chat_id)
+        if pending_head is None:
+            return None
+        log.info(
+            "Selecting queue head: chat=%s message_id=%s kind=%s media_class=%s media_type=%s title=%s startup_retry=%s",
+            chat_id, pending_head.get("message_id"), pending_head.get("kind"),
+            pending_head.get("media_class"), pending_head.get("media_type"),
+            pending_head.get("title") or pending_head.get("query"),
+            bool(pending_head.get("_startup_retry")),
+        )
         request = music_queue.pop_next(chat_id)
         if request is None:
             return None
@@ -686,6 +732,7 @@ async def _stream_end_handler(_: PyTgCalls, update: StreamEnded) -> None:
         _cleanup_track(track)
         request = track.get("request")
         if request:
+            request["_startup_retry"] = True
             try:
                 music_queue.add(chat_id, request, front=True)
             except QueueFullError:
@@ -871,6 +918,11 @@ async def do_play(
     duration: int = 0,
     is_video: bool = False,
     media_type: str | None = None,
+    telegram_message_id: int | None = None,
+    telegram_media_class: str | None = None,
+    mime_type: str | None = None,
+    file_size: int | None = None,
+    file_name: str | None = None,
 ) -> None:
     if not await require_player_access(update, context):
         return
@@ -891,17 +943,38 @@ async def do_play(
         "is_video": bool(is_video),
         "media_type": media_type or ("video" if is_video else "audio"),
         "has_audio": True,
+        "message_id": telegram_message_id,
+        "media_class": telegram_media_class,
+        "mime_type": mime_type,
+        "file_size": file_size,
+        "file_name": file_name,
         "requester": requester,
         "requester_id": requester_id,
     }
     status = await message.reply_text("🔎 درخواست موزیک دریافت شد…")
     async with _queue_lock(chat.id):
+        is_active = bool(active_tracks.get(chat.id))
+        removed_retries = 0
+        removed_legacy_head = False
+        if not is_active and media_file_id:
+            removed_retries = music_queue.discard_startup_retries(chat.id)
+            removed_legacy_head = music_queue.discard_legacy_head_telegram(chat.id)
+        pending_before = music_queue.list(chat.id)
         try:
-            position = music_queue.add(chat.id, request)
+            # A newly selected item must play before a saved failed retry.
+            # While a track is active, preserve normal FIFO queue behavior.
+            position = music_queue.add(chat.id, request, front=not is_active)
         except QueueFullError as exc:
             await status.edit_text(f"⚠️ {exc}")
             return
-        if active_tracks.get(chat.id):
+        log.info(
+            "Playback request queued: chat=%s message_id=%s kind=%s media_class=%s media_type=%s active=%s inserted_front=%s pending_before=%s removed_startup_retries=%s removed_legacy_head=%s head_before=%s",
+            chat.id, request.get("message_id"), request.get("kind"),
+            request.get("media_class"), request.get("media_type"), is_active,
+            not is_active, len(pending_before), removed_retries, removed_legacy_head,
+            (pending_before[0].get("title") if pending_before else None),
+        )
+        if is_active:
             await status.edit_text(f"➕ به صف اضافه شد (جایگاه {position}).\n🎵 {request['title']}")
             return
         track = await _start_next_locked(chat.id)
@@ -956,12 +1029,36 @@ async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYP
             or replied.caption
             or "رسانهٔ تلگرام"
         )
+        media_class = (
+            "animation" if replied.animation else
+            "video" if replied.video else
+            "video_note" if replied.video_note else
+            "voice" if replied.voice else
+            "audio" if replied.audio else
+            "document" if replied.document else
+            "unknown"
+        )
+        mime_type = getattr(media, "mime_type", None)
+        file_size = getattr(media, "file_size", None)
+        file_name = getattr(media, "file_name", None)
+        log.info(
+            "Telegram reply media received: chat=%s command_message_id=%s replied_message_id=%s media_class=%s inferred_type=%s mime=%s size=%s duration=%s filename_ext=%s",
+            update.effective_chat.id, message.message_id, replied.message_id,
+            media_class, media_type, mime_type, file_size,
+            getattr(media, "duration", 0),
+            os.path.splitext(file_name or "")[1].lower() or None,
+        )
         await do_play(
             update, context, "", media_file_id=media.file_id,
             title_override=title,
             duration=int(getattr(media, "duration", 0) or 0),
             is_video=is_video,
             media_type=media_type,
+            telegram_message_id=replied.message_id,
+            telegram_media_class=media_class,
+            mime_type=mime_type,
+            file_size=file_size,
+            file_name=file_name,
         )
         return
     replied_text = (replied.text or replied.caption or "").strip()
