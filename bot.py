@@ -871,7 +871,6 @@ async def do_play(
     duration: int = 0,
     is_video: bool = False,
     media_type: str | None = None,
-    auto_detect_media: bool = False,
 ) -> None:
     if not await require_player_access(update, context):
         return
@@ -891,7 +890,6 @@ async def do_play(
         "duration": int(duration or 0),
         "is_video": bool(is_video),
         "media_type": media_type or ("video" if is_video else "audio"),
-        "auto_detect_media": bool(auto_detect_media),
         "has_audio": True,
         "requester": requester,
         "requester_id": requester_id,
@@ -964,7 +962,6 @@ async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYP
             duration=int(getattr(media, "duration", 0) or 0),
             is_video=is_video,
             media_type=media_type,
-            auto_detect_media=bool(replied.document is not None),
         )
         return
     replied_text = (replied.text or replied.caption or "").strip()
