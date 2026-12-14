@@ -21,7 +21,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 from music_queue import MusicQueueStore, QueueFullError
-from stream_diagnostics import build_media_ffmpeg_parameters, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label
+from stream_diagnostics import build_media_ffmpeg_parameters, classify_media_streams, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label
 from pytgcalls import PyTgCalls
 from pytgcalls import filters as pytgcalls_filters
 from pytgcalls.types import MediaStream, StreamEnded
@@ -477,15 +477,32 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
             if diagnostic.get("probe_exit") == 0:
                 request["has_audio"] = bool(diagnostic.get("has_audio"))
                 request["has_video"] = bool(diagnostic.get("has_video"))
-                if request.get("is_video") and not request["has_video"]:
-                    raise ValueError("فایل به‌عنوان ویدیو ارسال شده، اما ترک تصویری معتبر ندارد.")
-                if not request.get("is_video") and not request["has_audio"]:
-                    raise ValueError("فایل صوتی ترک صوتی قابل پخش ندارد.")
-                if request.get("is_video") and not request["has_audio"]:
+                detected_type = classify_media_streams(
+                    has_audio=request["has_audio"],
+                    has_video=request["has_video"],
+                )
+                if detected_type is None:
+                    raise ValueError("فایل تلگرام هیچ ترک صوتی یا تصویری قابل پخشی ندارد.")
+                # Telegram's media label and MIME type are hints only. The downloaded
+                # container's actual streams decide whether this is audio or video.
+                request["is_video"] = detected_type == "video"
+                request["media_type"] = detected_type
+                probed_duration = diagnostic.get("duration")
+                if not request.get("duration") and probed_duration:
+                    try:
+                        request["duration"] = max(0, int(float(probed_duration)))
+                    except (TypeError, ValueError):
+                        pass
+                if request["is_video"] and not request["has_audio"]:
                     log.info(
                         "Silent video/animation detected; audio stream disabled: chat=%s media_type=%s",
                         chat_id, request.get("media_type", "video"),
                     )
+            else:
+                log.warning(
+                    "Telegram media probe unavailable; using Telegram metadata hints: chat=%s media_type=%s video_hint=%s",
+                    chat_id, request.get("media_type"), bool(request.get("is_video")),
+                )
             else:
                 # If probing is unavailable, retain the previous safe assumption for
                 # ordinary audio/video files; never infer silence from a failed probe.
@@ -855,6 +872,7 @@ async def do_play(
     duration: int = 0,
     is_video: bool = False,
     media_type: str | None = None,
+    auto_detect_media: bool = False,
 ) -> None:
     if not await require_player_access(update, context):
         return
@@ -874,6 +892,7 @@ async def do_play(
         "duration": int(duration or 0),
         "is_video": bool(is_video),
         "media_type": media_type or ("video" if is_video else "audio"),
+        "auto_detect_media": bool(auto_detect_media),
         "has_audio": True,
         "requester": requester,
         "requester_id": requester_id,
@@ -921,13 +940,18 @@ async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYP
         None
     )
     if not media and replied.document:
+        # Telegram may expose a gallery-selected song as Document with a generic
+        # MIME type. Accept the document and let ffprobe inspect its real streams.
         mime = (replied.document.mime_type or "").lower()
         filename = (replied.document.file_name or "").lower()
-        if mime.startswith(("audio/", "video/")) or mime == "image/gif" or filename.endswith(".gif"):
-            media = replied.document
-            is_animation = mime == "image/gif" or filename.endswith(".gif")
-            is_video = mime.startswith("video/") or is_animation
-            media_type = "animation" if is_animation else "video" if is_video else "audio"
+        media = replied.document
+        is_animation = mime == "image/gif" or filename.endswith((".gif", ".webp"))
+        is_video = (
+            mime.startswith("video/")
+            or is_animation
+            or filename.endswith((".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".3gp"))
+        )
+        media_type = "animation" if is_animation else "video" if is_video else "audio"
     if media:
         title = (
             getattr(media, "title", None)
@@ -941,6 +965,7 @@ async def play_replied_message(update: Update, context: ContextTypes.DEFAULT_TYP
             duration=int(getattr(media, "duration", 0) or 0),
             is_video=is_video,
             media_type=media_type,
+            auto_detect_media=bool(replied.document is not None),
         )
         return
     replied_text = (replied.text or replied.caption or "").strip()
