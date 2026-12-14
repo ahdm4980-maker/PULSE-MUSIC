@@ -638,6 +638,16 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
 
 async def _start_next_locked(chat_id: int) -> dict[str, Any] | None:
     while True:
+        pending_head = music_queue.peek(chat_id)
+        if pending_head is None:
+            return None
+        log.info(
+            "Selecting queue head: chat=%s message_id=%s kind=%s media_class=%s media_type=%s title=%s startup_retry=%s",
+            chat_id, pending_head.get("message_id"), pending_head.get("kind"),
+            pending_head.get("media_class"), pending_head.get("media_type"),
+            pending_head.get("title") or pending_head.get("query"),
+            bool(pending_head.get("_startup_retry")),
+        )
         request = music_queue.pop_next(chat_id)
         if request is None:
             return None
