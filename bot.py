@@ -499,14 +499,13 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
                         chat_id, request.get("media_type", "video"),
                     )
             else:
+                # If probing is unavailable, retain Telegram's media metadata as a
+                # fallback; never infer silence from a failed probe.
+                request.setdefault("has_audio", True)
                 log.warning(
                     "Telegram media probe unavailable; using Telegram metadata hints: chat=%s media_type=%s video_hint=%s",
                     chat_id, request.get("media_type"), bool(request.get("is_video")),
                 )
-            else:
-                # If probing is unavailable, retain the previous safe assumption for
-                # ordinary audio/video files; never infer silence from a failed probe.
-                request.setdefault("has_audio", True)
             diagnostic["probe_stderr"] = str(diagnostic.get("probe_stderr") or "").replace(file_path, "[temporary-media]")
             diagnostic["decode_stderr"] = str(diagnostic.get("decode_stderr") or "").replace(file_path, "[temporary-media]")
             log.info(
