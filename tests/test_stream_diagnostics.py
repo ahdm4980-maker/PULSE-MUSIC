@@ -53,17 +53,17 @@ class StreamDiagnosticsTests(unittest.TestCase):
         self.assertIn("--audio -atmid -af atempo=0.9", command)
         self.assertIn("--video -atmid -sws_flags fast_bilinear", command)
 
-    def test_video_output_parameters_preserve_portrait_720p_at_30fps(self):
-        self.assertEqual(video_output_parameters(720, 1280, "30000/1001"), (720, 1280, 30))
+    def test_video_output_parameters_cap_portrait_to_480p_at_20fps(self):
+        self.assertEqual(video_output_parameters(720, 1280, "30000/1001"), (480, 854, 20))
 
-    def test_video_output_parameters_preserve_landscape_720p_at_30fps(self):
-        self.assertEqual(video_output_parameters(1280, 720, "30/1"), (1280, 720, 30))
+    def test_video_output_parameters_cap_landscape_to_480p_at_20fps(self):
+        self.assertEqual(video_output_parameters(1280, 720, "30/1"), (854, 480, 20))
 
-    def test_video_output_parameters_cap_high_frame_rate(self):
-        self.assertEqual(video_output_parameters(1920, 1080, "60/1"), (1280, 720, 30))
+    def test_video_output_parameters_cap_high_resolution_and_frame_rate(self):
+        self.assertEqual(video_output_parameters(1920, 1080, "60/1"), (854, 480, 20))
 
     def test_video_output_parameters_fallback_for_missing_metadata(self):
-        self.assertEqual(video_output_parameters(None, None, None), (720, 720, 30))
+        self.assertEqual(video_output_parameters(None, None, None), (480, 480, 20))
 
     def test_stream_flags_for_audio_only_media(self):
         self.assertEqual(media_stream_flags(is_video=False, has_audio=True), (True, False))
