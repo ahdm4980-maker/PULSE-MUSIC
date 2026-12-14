@@ -623,6 +623,13 @@ async def _prepare_request(chat_id: int, request: dict[str, Any]) -> dict[str, A
             "duration": duration,
             "file_path": file_path,
             "source_label": source_label,
+            "request_metadata": {
+                key: request.get(key)
+                for key in (
+                    "is_video", "has_audio", "has_video", "media_type",
+                    "video_width", "video_height", "video_frame_rate", "duration",
+                )
+            },
         }
     except BaseException:
         if file_path:
@@ -632,12 +639,14 @@ async def _prepare_request(chat_id: int, request: dict[str, Any]) -> dict[str, A
 
 async def _prefetch_worker(chat_id: int, request: dict[str, Any]) -> None:
     request_id = str(request.get("_request_id") or "")
+    prepared_ok = False
     try:
         prepared = await _prepare_request(chat_id, request)
         previous = prefetched_media.pop(chat_id, None)
         if previous:
             _cleanup_track(previous[1])
         prefetched_media[chat_id] = (request_id, prepared)
+        prepared_ok = True
         log.info(
             "Next track prefetched: chat=%s request_id=%s kind=%s",
             chat_id, request_id, request.get("kind"),
@@ -651,6 +660,8 @@ async def _prefetch_worker(chat_id: int, request: dict[str, Any]) -> None:
         entry = prefetch_tasks.get(chat_id)
         if entry and entry[1] is current:
             prefetch_tasks.pop(chat_id, None)
+        if prepared_ok and active_tracks.get(chat_id):
+            _schedule_prefetch(chat_id)
 
 
 def _schedule_prefetch(chat_id: int) -> None:
@@ -710,6 +721,7 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
     prepared = await _take_prefetched_request(chat_id, request)
     if prepared is None:
         prepared = await _prepare_request(chat_id, request)
+    request.update(prepared.get("request_metadata") or {})
     file_path = prepared.get("file_path")
     url = prepared["url"]
     title = prepared["title"]
