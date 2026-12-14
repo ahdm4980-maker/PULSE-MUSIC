@@ -4,10 +4,22 @@ import unittest
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-from stream_diagnostics import build_media_ffmpeg_parameters, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label
+from stream_diagnostics import build_media_ffmpeg_parameters, classify_media_streams, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label
 
 
 class StreamDiagnosticsTests(unittest.TestCase):
+    def test_audio_document_is_classified_as_audio(self):
+        self.assertEqual(classify_media_streams(has_audio=True, has_video=False), "audio")
+
+    def test_video_document_with_audio_is_classified_as_video(self):
+        self.assertEqual(classify_media_streams(has_audio=True, has_video=True), "video")
+
+    def test_silent_video_document_is_classified_as_video(self):
+        self.assertEqual(classify_media_streams(has_audio=False, has_video=True), "video")
+
+    def test_document_without_audio_or_video_is_rejected(self):
+        self.assertIsNone(classify_media_streams(has_audio=False, has_video=False))
+
     def test_very_early_end_is_startup_failure(self):
         self.assertTrue(is_startup_stream_end(100.0, 102.0, 10.0))
 
