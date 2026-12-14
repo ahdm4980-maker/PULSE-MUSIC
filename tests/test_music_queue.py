@@ -50,6 +50,13 @@ class MusicQueueStoreTests(unittest.TestCase):
         self.assertEqual(self.queue.clear(-1001), 2)
         self.assertEqual(self.queue.count(-1001), 0)
 
+    def test_request_id_persists_for_prefetch_matching(self) -> None:
+        item = request("prefetch candidate")
+        item["_request_id"] = "request-123"
+        self.queue.add(-1001, item)
+        self.assertEqual(self.queue.peek(-1001)["_request_id"], "request-123")
+        self.assertEqual(self.queue.pop_next(-1001)["_request_id"], "request-123")
+
     def test_repeat_mode_persists(self) -> None:
         self.queue.set_repeat_mode(-1001, "queue")
         reopened = MusicQueueStore(self.db_path)
