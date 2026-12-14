@@ -1378,10 +1378,19 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     query = update.callback_query
     if query is None or query.message is None:
         return
-    if not await has_player_access(update, context, query.from_user.id):
-        await query.answer("⛔ فقط مالک گروه، سازنده ربات و مدیران پلیر اجازه کنترل دارند.", show_alert=True)
-        return
+    # Acknowledge the Telegram callback immediately; access checks and playback work follow.
     await query.answer()
+    if not await has_player_access(update, context, query.from_user.id):
+        await query.message.reply_text("⛔ فقط مالک گروه، سازنده ربات و مدیران پلیر اجازه کنترل دارند.")
+        return
+    async with _queue_lock(query.message.chat.id):
+        await _playback_callback_impl(update, context)
+
+
+async def _playback_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or query.message is None:
+        return
     chat_id = query.message.chat.id
     parts = (query.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
@@ -1392,19 +1401,18 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await query.message.reply_text(body)
         return
     if action == "skip":
-        async with _queue_lock(chat_id):
-            if not active_tracks.get(chat_id):
-                await query.message.reply_text("ℹ️ آهنگی در حال پخش نیست.")
-                return
-            old = active_tracks.get(chat_id)
-            next_track = await _start_next_locked(chat_id)
-            if next_track:
-                await query.message.reply_text(f"⏭ آهنگ بعدی: {next_track['title']}")
-            else:
-                active_tracks.pop(chat_id, None)
-                _cleanup_track(old)
-                await voice_calls.leave_call(chat_id)
-                await query.message.reply_text("⏹ صف خالی شد.")
+        if not active_tracks.get(chat_id):
+            await query.message.reply_text("ℹ️ آهنگی در حال پخش نیست.")
+            return
+        old = active_tracks.get(chat_id)
+        next_track = await _start_next_locked(chat_id)
+        if next_track:
+            await query.message.reply_text(f"⏭ آهنگ بعدی: {next_track['title']}")
+        else:
+            active_tracks.pop(chat_id, None)
+            _cleanup_track(old)
+            await voice_calls.leave_call(chat_id)
+            await query.message.reply_text("⏹ صف خالی شد.")
         return
     if not track:
         await query.edit_message_text("ℹ️ پخشی برای کنترل وجود ندارد.")
@@ -1473,7 +1481,7 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await query.edit_message_reply_markup(reply_markup=None)
             return
         elif action != "refresh":
-            await query.answer("این دکمه شناخته نشد.", show_alert=True)
+            await query.message.reply_text("این دکمه شناخته نشد.")
             return
         await query.edit_message_text(
             await panel_text(chat_id, track),
@@ -1481,7 +1489,7 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
     except Exception as exc:
         log.exception("Playback panel action %s failed for chat %s", action, chat_id)
-        await query.answer(f"خطا در اجرای فرمان: {str(exc)[:180]}", show_alert=True)
+        await query.message.reply_text(f"❌ خطا در اجرای فرمان: {str(exc)[:180]}")
 
 
 async def pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
