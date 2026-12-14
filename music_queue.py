@@ -64,7 +64,7 @@ class MusicQueueStore:
         allowed = {
             "kind", "query", "file_id", "title", "duration", "is_video",
             "media_type", "has_audio", "has_video", "message_id", "media_class",
-            "mime_type", "file_size", "file_name", "_startup_retry",
+            "mime_type", "file_size", "file_name", "_startup_retry", "_request_id",
             "requester", "requester_id",
         }
         clean = {key: track.get(key) for key in allowed if key in track}

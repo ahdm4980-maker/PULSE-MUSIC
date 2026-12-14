@@ -10,6 +10,7 @@ import tempfile
 import time
 import shutil
 import subprocess
+import uuid
 
 import yt_dlp
 from dotenv import load_dotenv
@@ -34,10 +35,8 @@ logging.basicConfig(
 )
 log = logging.getLogger("pulse-music")
 
-# Expose media-pipeline diagnostics without enabling verbose packet-level logging.
-# PyTgCalls 3.0.1 derives its FFmpeg subprocess verbosity from this logger level:
-# DEBUG enables FFmpeg info output so stream-time failures are visible in host logs.
-logging.getLogger("ffmpeg").setLevel(logging.DEBUG)
+# Suppress FFmpeg's frequent per-frame progress output; keep PyTgCalls/NTgCalls warnings and errors.
+logging.getLogger("ffmpeg").setLevel(logging.WARNING)
 for _logger_name in ("pytgcalls", "ntgcalls", "av"):
     logging.getLogger(_logger_name).setLevel(logging.INFO)
 # HTTPX INFO messages contain full Telegram API URLs, including bot credentials.
@@ -108,6 +107,10 @@ OWNER_ID = int(os.getenv("OWNER_ID", "0") or 0)
 user_client: TelegramClient | None = None
 voice_calls: PyTgCalls | None = None
 play_locks: dict[int, asyncio.Lock] = {}
+player_access_cache: dict[tuple[int, int], tuple[bool, float]] = {}
+PLAYER_ACCESS_CACHE_SECONDS = 45.0
+prefetched_media: dict[int, tuple[str, dict[str, Any]]] = {}
+prefetch_tasks: dict[int, tuple[str, asyncio.Task]] = {}
 active_tracks: dict[int, dict[str, Any]] = {}
 PLAYER_ADMINS_FILE = os.getenv("PLAYER_ADMINS_FILE", "player_admins.json")
 player_admins: dict[str, set[int]] = {}
@@ -148,11 +151,20 @@ def save_player_admins() -> None:
 
 
 async def is_group_owner(context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_id: int) -> bool:
+    key = (chat_id, user_id)
+    now = time.monotonic()
+    cached = player_access_cache.get(key)
+    if cached and cached[1] > now:
+        return cached[0]
     try:
         member = await context.bot.get_chat_member(chat_id, user_id)
-        return member.status == "creator"
+        is_owner = member.status == "creator"
+        player_access_cache[key] = (is_owner, now + PLAYER_ACCESS_CACHE_SECONDS)
+        return is_owner
     except Exception:
-        log.exception("Could not verify group owner %s in chat %s", user_id, chat_id)
+        log.warning("Could not verify group owner status for chat=%s user=%s", chat_id, user_id)
+        # A short negative cache prevents repeated slow Telegram API calls on denied commands.
+        player_access_cache[key] = (False, now + 5.0)
         return False
 
 
@@ -163,9 +175,9 @@ async def has_player_access(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         return False
     if OWNER_ID and actor == OWNER_ID:
         return True
-    if await is_group_owner(context, chat.id, actor):
+    if actor in player_admins.get(str(chat.id), set()):
         return True
-    return actor in player_admins.get(str(chat.id), set())
+    return await is_group_owner(context, chat.id, actor)
 
 
 async def require_player_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -477,8 +489,9 @@ def _media_stream(
     )
 
 
-async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any]:
-    """Resolve a saved request only when it reaches the head of the queue."""
+async def _prepare_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any]:
+    """Resolve and validate media without starting playback; safe to prefetch."""
+    prepare_started = time.monotonic()
     file_path = None
     try:
         if request.get("kind") == "telegram":
@@ -544,8 +557,6 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
                     raise ValueError(
                         "این پیام به‌عنوان فایل صوتی دریافت شد، اما فایل دانلودشده فقط تصویر دارد و ترک صدا ندارد."
                     )
-                # Telegram's media label and MIME type are hints only. The downloaded
-                # container's actual streams decide whether this is audio or video.
                 request["is_video"] = detected_type == "video"
                 request["media_type"] = detected_type
                 probed_duration = diagnostic.get("duration")
@@ -560,8 +571,6 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
                         chat_id, request.get("media_type", "video"),
                     )
             else:
-                # If probing is unavailable, retain Telegram's media metadata as a
-                # fallback; never infer silence from a failed probe.
                 request.setdefault("has_audio", True)
                 log.warning(
                     "Telegram media probe unavailable; using Telegram metadata hints: chat=%s media_type=%s video_hint=%s",
@@ -606,68 +615,182 @@ async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any
             request["video_frame_rate"] = info.get("fps")
             title = info.get("title") or request["query"]
             duration = int(info.get("duration") or 0)
-
-        old_track = active_tracks.get(chat_id)
-        if old_track:
-            suppress_end_until[chat_id] = time.monotonic() + 2.5
-        started_at = time.monotonic()
         source_label = stream_source_label(url, local_file=bool(file_path))
-        track = {
-            "title": title, "url": url, "duration": duration,
-            "paused": False, "volume": 100, "speed": 1.0, "offset": 0,
-            "muted": False, "is_video": bool(request.get("is_video")),
-            "has_audio": bool(request.get("has_audio", True)),
-            "media_type": request.get("media_type", "video" if request.get("is_video") else "audio"),
-            "file_path": file_path, "request": request,
-            "requester": request.get("requester", "ناشناس"),
-            "started_at": started_at, "source_label": source_label,
-            "startup_pending": True, "startup_failed": False,
-            "panel_message_id": None,
-        }
         log.info(
-            "Submitting voice stream: chat=%s message_id=%s kind=%s media_class=%s media_type=%s source=%s video=%s has_audio=%s duration=%s",
-            chat_id, request.get("message_id"), request.get("kind", "query"),
-            request.get("media_class"), request.get("media_type"), source_label,
-            bool(request.get("is_video")), bool(request.get("has_audio", True)), duration,
+            "Media preparation complete: chat=%s request_id=%s kind=%s elapsed=%.3fs source=%s",
+            chat_id, request.get("_request_id"), request.get("kind"),
+            time.monotonic() - prepare_started, source_label,
         )
-        # Register the pending track before play() so a very early StreamEnded
-        # event can be classified instead of being mistaken for normal completion.
-        active_tracks[chat_id] = track
-        try:
-            await voice_calls.play(
-                chat_id,
-                _media_stream(
-                    url,
-                    bool(request.get("is_video")),
-                    has_audio=bool(request.get("has_audio", True)),
-                    video_width=request.get("video_width"),
-                    video_height=request.get("video_height"),
-                    video_frame_rate=request.get("video_frame_rate"),
-                ),
-            )
-        except Exception:
-            if active_tracks.get(chat_id) is track:
-                if old_track is not None:
-                    active_tracks[chat_id] = old_track
-                else:
-                    active_tracks.pop(chat_id, None)
-            log.exception(
-                "PyTgCalls rejected voice stream: chat=%s kind=%s source=%s",
-                chat_id, request.get("kind", "query"), source_label,
-            )
-            if file_path:
-                _cleanup_track({"file_path": file_path})
-            raise
-        track["startup_pending"] = False
-        _cleanup_track(old_track)
-        if track.get("startup_failed"):
-            return track
-        log.info("PyTgCalls accepted voice stream: chat=%s source=%s", chat_id, source_label)
-        return track
-    except Exception:
+        return {
+            "url": url,
+            "title": title,
+            "duration": duration,
+            "file_path": file_path,
+            "source_label": source_label,
+            "request_metadata": {
+                key: request.get(key)
+                for key in (
+                    "is_video", "has_audio", "has_video", "media_type",
+                    "video_width", "video_height", "video_frame_rate", "duration",
+                )
+            },
+        }
+    except BaseException:
         if file_path:
             _cleanup_track({"file_path": file_path})
         raise
+
+
+async def _prefetch_worker(chat_id: int, request: dict[str, Any]) -> None:
+    request_id = str(request.get("_request_id") or "")
+    prepared_ok = False
+    try:
+        prepared = await _prepare_request(chat_id, request)
+        previous = prefetched_media.pop(chat_id, None)
+        if previous:
+            _cleanup_track(previous[1])
+        prefetched_media[chat_id] = (request_id, prepared)
+        prepared_ok = True
+        log.info(
+            "Next track prefetched: chat=%s request_id=%s kind=%s",
+            chat_id, request_id, request.get("kind"),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("Next track prefetch failed: chat=%s request_id=%s", chat_id, request_id)
+    finally:
+        current = asyncio.current_task()
+        entry = prefetch_tasks.get(chat_id)
+        if entry and entry[1] is current:
+            prefetch_tasks.pop(chat_id, None)
+        if prepared_ok and active_tracks.get(chat_id):
+            _schedule_prefetch(chat_id)
+
+
+def _schedule_prefetch(chat_id: int) -> None:
+    """Prepare the next queue item in the background while the current track plays."""
+    if not active_tracks.get(chat_id):
+        return
+    request = music_queue.peek(chat_id)
+    if not request:
+        return
+    request_id = str(request.get("_request_id") or "")
+    if not request_id:
+        return
+    cached = prefetched_media.get(chat_id)
+    if cached and cached[0] == request_id:
+        return
+    running = prefetch_tasks.get(chat_id)
+    if running:
+        if running[0] == request_id:
+            return
+        return
+    if cached:
+        prefetched_media.pop(chat_id, None)
+        _cleanup_track(cached[1])
+    task = asyncio.create_task(_prefetch_worker(chat_id, request))
+    prefetch_tasks[chat_id] = (request_id, task)
+
+
+def _discard_prefetch(chat_id: int) -> None:
+    running = prefetch_tasks.pop(chat_id, None)
+    if running:
+        running[1].cancel()
+    cached = prefetched_media.pop(chat_id, None)
+    if cached:
+        _cleanup_track(cached[1])
+
+
+async def _take_prefetched_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any] | None:
+    request_id = str(request.get("_request_id") or "")
+    if not request_id:
+        return None
+    running = prefetch_tasks.get(chat_id)
+    if running and running[0] == request_id:
+        await running[1]
+    cached = prefetched_media.get(chat_id)
+    if not cached:
+        return None
+    if cached[0] == request_id:
+        prefetched_media.pop(chat_id, None)
+        return cached[1]
+    prefetched_media.pop(chat_id, None)
+    _cleanup_track(cached[1])
+    return None
+
+
+async def _start_request(chat_id: int, request: dict[str, Any]) -> dict[str, Any]:
+    """Start a request, consuming a prefetched source when available."""
+    prepared = await _take_prefetched_request(chat_id, request)
+    if prepared is None:
+        prepared = await _prepare_request(chat_id, request)
+    request.update(prepared.get("request_metadata") or {})
+    file_path = prepared.get("file_path")
+    url = prepared["url"]
+    title = prepared["title"]
+    duration = int(prepared.get("duration") or 0)
+    source_label = prepared["source_label"]
+    old_track = active_tracks.get(chat_id)
+    if old_track:
+        suppress_end_until[chat_id] = time.monotonic() + 2.5
+    started_at = time.monotonic()
+    track = {
+        "title": title, "url": url, "duration": duration,
+        "paused": False, "volume": 100, "speed": 1.0, "offset": 0,
+        "muted": False, "is_video": bool(request.get("is_video")),
+        "has_audio": bool(request.get("has_audio", True)),
+        "media_type": request.get("media_type", "video" if request.get("is_video") else "audio"),
+        "file_path": file_path, "request": request,
+        "requester": request.get("requester", "ناشناس"),
+        "started_at": started_at, "source_label": source_label,
+        "startup_pending": True, "startup_failed": False,
+        "panel_message_id": None,
+    }
+    log.info(
+        "Submitting voice stream: chat=%s message_id=%s kind=%s media_class=%s media_type=%s source=%s video=%s has_audio=%s duration=%s",
+        chat_id, request.get("message_id"), request.get("kind", "query"),
+        request.get("media_class"), request.get("media_type"), source_label,
+        bool(request.get("is_video")), bool(request.get("has_audio", True)), duration,
+    )
+    active_tracks[chat_id] = track
+    stream_start_started = time.monotonic()
+    try:
+        await voice_calls.play(
+            chat_id,
+            _media_stream(
+                url,
+                bool(request.get("is_video")),
+                has_audio=bool(request.get("has_audio", True)),
+                video_width=request.get("video_width"),
+                video_height=request.get("video_height"),
+                video_frame_rate=request.get("video_frame_rate"),
+            ),
+        )
+    except Exception:
+        if active_tracks.get(chat_id) is track:
+            if old_track is not None:
+                active_tracks[chat_id] = old_track
+            else:
+                active_tracks.pop(chat_id, None)
+        log.exception(
+            "PyTgCalls rejected voice stream: chat=%s kind=%s source=%s",
+            chat_id, request.get("kind", "query"), source_label,
+        )
+        if file_path:
+            _cleanup_track({"file_path": file_path})
+        raise
+    track["startup_pending"] = False
+    _cleanup_track(old_track)
+    if track.get("startup_failed"):
+        return track
+    log.info(
+        "PyTgCalls accepted voice stream: chat=%s request_id=%s source=%s start_elapsed=%.3fs",
+        chat_id, request.get("_request_id"), source_label,
+        time.monotonic() - stream_start_started,
+    )
+    _schedule_prefetch(chat_id)
+    return track
 
 
 async def _start_next_locked(chat_id: int) -> dict[str, Any] | None:
@@ -859,14 +982,21 @@ async def skip_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def clear_queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_player_access(update, context):
         return
-    count = music_queue.clear(update.effective_chat.id)
+    chat_id = update.effective_chat.id
+    async with _queue_lock(chat_id):
+        _discard_prefetch(chat_id)
+        count = music_queue.clear(chat_id)
     await update.effective_message.reply_text(f"🧹 {count} آهنگ از صف انتظار پاک شد.")
 
 
 async def shuffle_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_player_access(update, context):
         return
-    count = music_queue.shuffle(update.effective_chat.id)
+    chat_id = update.effective_chat.id
+    async with _queue_lock(chat_id):
+        _discard_prefetch(chat_id)
+        count = music_queue.shuffle(chat_id)
+        _schedule_prefetch(chat_id)
     await update.effective_message.reply_text(f"🔀 ترتیب {count} آهنگ صف به‌صورت تصادفی تغییر کرد.")
 
 
@@ -969,6 +1099,7 @@ async def do_play(
         return
     requester, requester_id = _requester(update)
     request = {
+        "_request_id": uuid.uuid4().hex,
         "kind": "telegram" if media_file_id else "query",
         "query": query,
         "file_id": media_file_id,
@@ -1009,6 +1140,7 @@ async def do_play(
             (pending_before[0].get("title") if pending_before else None),
         )
         if is_active:
+            _schedule_prefetch(chat.id)
             await status.edit_text(f"➕ به صف اضافه شد (جایگاه {position}).\n🎵 {request['title']}")
             return
         track = await _start_next_locked(chat.id)
@@ -1127,6 +1259,13 @@ def normalize_digits(value: str) -> str:
 
 
 async def seek_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    if chat:
+        async with _queue_lock(chat.id):
+            await _seek_command_impl(update, context)
+
+
+async def _seek_command_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_player_access(update, context):
         return
     message = update.effective_message
@@ -1185,6 +1324,13 @@ async def seek_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def set_volume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    if chat:
+        async with _queue_lock(chat.id):
+            await _set_volume_command_impl(update, context)
+
+
+async def _set_volume_command_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await require_player_access(update, context):
         return
     message = update.effective_message
@@ -1259,6 +1405,7 @@ async def voice_action(update: Update, context: ContextTypes.DEFAULT_TYPE, actio
                 suppress_end_until[chat.id] = time.monotonic() + 10.0
                 await voice_calls.leave_call(chat.id)
                 _cleanup_track(active_tracks.pop(chat.id, None))
+                _discard_prefetch(chat.id)
                 count = music_queue.clear(chat.id)
                 reply = f"⏹ پخش متوقف شد و {count} مورد صف پاک شد."
         await message.reply_text(reply)
@@ -1270,10 +1417,19 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     query = update.callback_query
     if query is None or query.message is None:
         return
-    if not await has_player_access(update, context, query.from_user.id):
-        await query.answer("⛔ فقط مالک گروه، سازنده ربات و مدیران پلیر اجازه کنترل دارند.", show_alert=True)
-        return
+    # Acknowledge the Telegram callback immediately; access checks and playback work follow.
     await query.answer()
+    if not await has_player_access(update, context, query.from_user.id):
+        await query.message.reply_text("⛔ فقط مالک گروه، سازنده ربات و مدیران پلیر اجازه کنترل دارند.")
+        return
+    async with _queue_lock(query.message.chat.id):
+        await _playback_callback_impl(update, context)
+
+
+async def _playback_callback_impl(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or query.message is None:
+        return
     chat_id = query.message.chat.id
     parts = (query.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
@@ -1284,19 +1440,18 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await query.message.reply_text(body)
         return
     if action == "skip":
-        async with _queue_lock(chat_id):
-            if not active_tracks.get(chat_id):
-                await query.message.reply_text("ℹ️ آهنگی در حال پخش نیست.")
-                return
-            old = active_tracks.get(chat_id)
-            next_track = await _start_next_locked(chat_id)
-            if next_track:
-                await query.message.reply_text(f"⏭ آهنگ بعدی: {next_track['title']}")
-            else:
-                active_tracks.pop(chat_id, None)
-                _cleanup_track(old)
-                await voice_calls.leave_call(chat_id)
-                await query.message.reply_text("⏹ صف خالی شد.")
+        if not active_tracks.get(chat_id):
+            await query.message.reply_text("ℹ️ آهنگی در حال پخش نیست.")
+            return
+        old = active_tracks.get(chat_id)
+        next_track = await _start_next_locked(chat_id)
+        if next_track:
+            await query.message.reply_text(f"⏭ آهنگ بعدی: {next_track['title']}")
+        else:
+            active_tracks.pop(chat_id, None)
+            _cleanup_track(old)
+            await voice_calls.leave_call(chat_id)
+            await query.message.reply_text("⏹ صف خالی شد.")
         return
     if not track:
         await query.edit_message_text("ℹ️ پخشی برای کنترل وجود ندارد.")
@@ -1316,6 +1471,7 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             suppress_end_until[chat_id] = time.monotonic() + 10.0
             await voice_calls.leave_call(chat_id)
             _cleanup_track(active_tracks.pop(chat_id, None))
+            _discard_prefetch(chat_id)
             cleared = music_queue.clear(chat_id)
             await query.edit_message_text(f"⏹ پخش متوقف شد؛ {cleared} مورد صف پاک شد.")
             return
@@ -1365,7 +1521,7 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await query.edit_message_reply_markup(reply_markup=None)
             return
         elif action != "refresh":
-            await query.answer("این دکمه شناخته نشد.", show_alert=True)
+            await query.message.reply_text("این دکمه شناخته نشد.")
             return
         await query.edit_message_text(
             await panel_text(chat_id, track),
@@ -1373,7 +1529,7 @@ async def playback_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
     except Exception as exc:
         log.exception("Playback panel action %s failed for chat %s", action, chat_id)
-        await query.answer(f"خطا در اجرای فرمان: {str(exc)[:180]}", show_alert=True)
+        await query.message.reply_text(f"❌ خطا در اجرای فرمان: {str(exc)[:180]}")
 
 
 async def pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1407,6 +1563,12 @@ async def post_init(application: Application) -> None:
 
 
 async def post_shutdown(application: Application) -> None:
+    for _, task in list(prefetch_tasks.values()):
+        task.cancel()
+    if prefetch_tasks:
+        await asyncio.gather(*(task for _, task in prefetch_tasks.values()), return_exceptions=True)
+    for chat_id in list(prefetched_media):
+        _discard_prefetch(chat_id)
     if voice_calls is not None:
         try:
             await voice_calls.stop()
@@ -1418,7 +1580,7 @@ async def post_shutdown(application: Application) -> None:
 
 def main() -> None:
     validate_config()
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
+    app = Application.builder().token(BOT_TOKEN).concurrent_updates(16).post_init(post_init).post_shutdown(post_shutdown).build()
     app.add_handler(CallbackQueryHandler(playback_callback, pattern=r"^pulse:(pause|resume|stop|refresh|close|mute|skip|queue|volume:-?\d+|seek:-?\d+|speed:-?\d+(?:\.\d+)?)$"))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
