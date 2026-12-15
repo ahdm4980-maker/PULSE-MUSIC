@@ -138,7 +138,7 @@ def build_media_ffmpeg_parameters(
         parts.extend(["-ss", f"{float(offset):.2f}"])
     parts.extend(["--audio", "-atmid", "-af", f"atempo={safe_speed:.1f}"])
     if is_video:
-        parts.extend(["--video", "-atmid", "-sws_flags", "fast_bilinear"])
+        parts.extend(["--video", "-atmid", "-sws_flags", "lanczos"])
     return " ".join(parts)
 
 
@@ -147,11 +147,12 @@ def video_output_parameters(
     source_height: int | None,
     source_frame_rate: str | int | float | None,
 ) -> tuple[int, int, int]:
-    """Choose portrait/landscape output limits and preserve source FPS up to 30.
+    """Select the highest Telegram group-call profile without upscaling.
 
-    Telegram group-call video is capped at 720p/30fps. The limits are
-    orientation-aware so portrait media can use 720x1280 and landscape media
-    can use 1280x720 without forcing one orientation into the other.
+    Telegram group-call video is limited to 720p at up to 30 fps. Preserve
+    the source aspect ratio and native dimensions whenever they fit inside
+    that limit; downscale larger sources proportionally. Never upscale small
+    sources, since that cannot restore detail and only wastes CPU/bandwidth.
     """
     try:
         width = int(source_width or 0)
@@ -159,12 +160,17 @@ def video_output_parameters(
     except (TypeError, ValueError):
         width, height = 0, 0
 
-    if width and height and width > height:
-        max_width, max_height = 1280, 720
-    elif width and height and height > width:
-        max_width, max_height = 720, 1280
+    if width > 0 and height > 0:
+        if width >= height:
+            max_width, max_height = 1280, 720
+        else:
+            max_width, max_height = 720, 1280
+        scale = min(1.0, max_width / width, max_height / height)
+        output_width = max(2, int(width * scale) // 2 * 2)
+        output_height = max(2, int(height * scale) // 2 * 2)
     else:
-        max_width, max_height = 720, 720
+        # Metadata fallback: conservative square canvas within the 720p cap.
+        output_width, output_height = 720, 720
 
     try:
         rate_text = str(source_frame_rate or "").strip()
@@ -179,8 +185,8 @@ def video_output_parameters(
 
     if frame_rate <= 0:
         frame_rate = 30.0
-    frame_rate = max(1, min(30, round(frame_rate)))
-    return max_width, max_height, frame_rate
+    output_fps = max(1, min(30, round(frame_rate)))
+    return output_width, output_height, output_fps
 
 
 def media_stream_flags(*, is_video: bool, has_audio: bool = True) -> tuple[bool, bool]:

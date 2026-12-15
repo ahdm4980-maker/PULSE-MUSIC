@@ -51,7 +51,7 @@ class StreamDiagnosticsTests(unittest.TestCase):
         command = build_media_ffmpeg_parameters(is_video=True, offset=31.25, speed=0.9)
         self.assertIn("-ss 31.25", command)
         self.assertIn("--audio -atmid -af atempo=0.9", command)
-        self.assertIn("--video -atmid -sws_flags fast_bilinear", command)
+        self.assertIn("--video -atmid -sws_flags lanczos", command)
 
     def test_video_output_parameters_preserve_portrait_720p_at_30fps(self):
         self.assertEqual(video_output_parameters(720, 1280, "30000/1001"), (720, 1280, 30))
@@ -59,8 +59,19 @@ class StreamDiagnosticsTests(unittest.TestCase):
     def test_video_output_parameters_preserve_landscape_720p_at_30fps(self):
         self.assertEqual(video_output_parameters(1280, 720, "30/1"), (1280, 720, 30))
 
-    def test_video_output_parameters_cap_high_frame_rate(self):
+    def test_video_output_parameters_downscale_high_resolution_to_720p(self):
         self.assertEqual(video_output_parameters(1920, 1080, "60/1"), (1280, 720, 30))
+        self.assertEqual(video_output_parameters(1080, 1920, "60/1"), (720, 1280, 30))
+
+    def test_video_output_parameters_do_not_upscale_small_sources(self):
+        self.assertEqual(video_output_parameters(360, 640, "24/1"), (360, 640, 24))
+        self.assertEqual(video_output_parameters(640, 360, "15/1"), (640, 360, 15))
+
+    def test_video_output_parameters_preserve_aspect_ratio_and_even_dimensions(self):
+        width, height, fps = video_output_parameters(1080, 1440, "29.97")
+        self.assertEqual((width, height, fps), (720, 960, 30))
+        self.assertEqual(width % 2, 0)
+        self.assertEqual(height % 2, 0)
 
     def test_video_output_parameters_fallback_for_missing_metadata(self):
         self.assertEqual(video_output_parameters(None, None, None), (720, 720, 30))
