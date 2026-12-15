@@ -138,7 +138,7 @@ def build_media_ffmpeg_parameters(
         parts.extend(["-ss", f"{float(offset):.2f}"])
     parts.extend(["--audio", "-atmid", "-af", f"atempo={safe_speed:.1f}"])
     if is_video:
-        parts.extend(["--video", "-atmid", "-sws_flags", "fast_bilinear"])
+        parts.extend(["--video", "-atmid", "-sws_flags", "lanczos"])
     return " ".join(parts)
 
 
@@ -147,10 +147,12 @@ def video_output_parameters(
     source_height: int | None,
     source_frame_rate: str | int | float | None,
 ) -> tuple[int, int, int]:
-    """Choose a conservative portrait/landscape output cap for smoother calls.
+    """Select the highest Telegram group-call profile without upscaling.
 
-    The experimental profile limits video to 480p-class dimensions and 20fps.
-    Audio processing and stream flags are deliberately unchanged.
+    Telegram group-call video is limited to 720p at up to 30 fps. Preserve
+    the source aspect ratio and native dimensions whenever they fit inside
+    that limit; downscale larger sources proportionally. Never upscale small
+    sources, since that cannot restore detail and only wastes CPU/bandwidth.
     """
     try:
         width = int(source_width or 0)
@@ -158,16 +160,33 @@ def video_output_parameters(
     except (TypeError, ValueError):
         width, height = 0, 0
 
-    if width and height and width > height:
-        max_width, max_height = 854, 480
-    elif width and height and height > width:
-        max_width, max_height = 480, 854
+    if width > 0 and height > 0:
+        if width >= height:
+            max_width, max_height = 1280, 720
+        else:
+            max_width, max_height = 720, 1280
+        scale = min(1.0, max_width / width, max_height / height)
+        output_width = max(2, int(width * scale) // 2 * 2)
+        output_height = max(2, int(height * scale) // 2 * 2)
     else:
-        max_width, max_height = 480, 480
+        # Metadata fallback: conservative square canvas within the 720p cap.
+        output_width, output_height = 720, 720
 
-    # Fixed conservative frame-rate cap for the video-only experiment.
-    # Keep source_frame_rate in the signature for call-site compatibility.
-    return max_width, max_height, 20
+    try:
+        rate_text = str(source_frame_rate or "").strip()
+        if "/" in rate_text:
+            numerator, denominator = rate_text.split("/", 1)
+            denominator_value = float(denominator)
+            frame_rate = float(numerator) / denominator_value if denominator_value else 30.0
+        else:
+            frame_rate = float(rate_text) if rate_text else 30.0
+    except (TypeError, ValueError, ZeroDivisionError):
+        frame_rate = 30.0
+
+    if frame_rate <= 0:
+        frame_rate = 30.0
+    output_fps = max(1, min(30, round(frame_rate)))
+    return output_width, output_height, output_fps
 
 
 def media_stream_flags(*, is_video: bool, has_audio: bool = True) -> tuple[bool, bool]:
