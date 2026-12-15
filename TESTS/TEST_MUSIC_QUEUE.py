@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from music_queue import MAX_QUEUE_PER_CHAT, MusicQueueStore, QueueFullError
+from MUSIC_QUEUE import MAX_QUEUE_PER_CHAT, MusicQueueStore, QueueFullError
 
 
 def request(title: str) -> dict:

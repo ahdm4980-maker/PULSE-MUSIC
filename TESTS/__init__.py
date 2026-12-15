@@ -1,0 +1,1 @@
+"""PULSE-MUSIC automated tests."""
