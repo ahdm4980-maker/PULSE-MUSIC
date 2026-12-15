@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - feature/**
+      - refactor/**
   pull_request:
     branches:
       - main
@@ -19,5 +20,5 @@ jobs:
           python-version: "3.13"
       - name: Compile Python sources
         run: python -m compileall -q .
-      - name: Run queue unit tests
-        run: python -m unittest discover -s tests -v
+      - name: Run unit tests
+        run: python -m unittest discover -s TESTS -p 'TEST_*.py' -v

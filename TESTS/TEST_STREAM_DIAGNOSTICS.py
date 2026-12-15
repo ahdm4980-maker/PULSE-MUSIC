@@ -4,7 +4,7 @@ import unittest
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-from stream_diagnostics import build_media_ffmpeg_parameters, classify_media_streams, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label, video_output_parameters
+from STREAM_DIAGNOSTICS import build_media_ffmpeg_parameters, classify_media_streams, inspect_local_media, is_startup_stream_end, media_stream_flags, stream_source_label, video_output_parameters
 
 
 class StreamDiagnosticsTests(unittest.TestCase):
@@ -85,8 +85,8 @@ class StreamDiagnosticsTests(unittest.TestCase):
                 "format": {"format_name": "mov,mp4", "duration": "12.5"},
                 "streams": [{"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000", "avg_frame_rate": "0/0"}],
             })
-            with patch("stream_diagnostics.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
-                "stream_diagnostics.subprocess.run",
+            with patch("STREAM_DIAGNOSTICS.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
+                "STREAM_DIAGNOSTICS.subprocess.run",
                 side_effect=[
                     CompletedProcess([], 0, stdout=probe_output, stderr=""),
                     CompletedProcess([], 0, stdout="", stderr=""),
@@ -111,8 +111,8 @@ class StreamDiagnosticsTests(unittest.TestCase):
                     "pix_fmt": "yuv420p",
                 }],
             })
-            with patch("stream_diagnostics.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
-                "stream_diagnostics.subprocess.run",
+            with patch("STREAM_DIAGNOSTICS.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
+                "STREAM_DIAGNOSTICS.subprocess.run",
                 side_effect=[
                     CompletedProcess([], 0, stdout=probe_output, stderr=""),
                     CompletedProcess([], 0, stdout="", stderr=""),
@@ -130,8 +130,8 @@ class StreamDiagnosticsTests(unittest.TestCase):
                 "format": {"format_name": "mov,mp4", "duration": "4.0"},
                 "streams": [{"codec_type": "video", "codec_name": "h264", "width": 480, "height": 480}],
             })
-            with patch("stream_diagnostics.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
-                "stream_diagnostics.subprocess.run",
+            with patch("STREAM_DIAGNOSTICS.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
+                "STREAM_DIAGNOSTICS.subprocess.run",
                 side_effect=[
                     CompletedProcess([], 0, stdout=probe_output, stderr=""),
                     CompletedProcess([], 0, stdout="", stderr=""),
@@ -144,8 +144,8 @@ class StreamDiagnosticsTests(unittest.TestCase):
 
     def test_local_media_probe_failure_is_reported(self):
         with tempfile.NamedTemporaryFile() as media:
-            with patch("stream_diagnostics.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
-                "stream_diagnostics.subprocess.run",
+            with patch("STREAM_DIAGNOSTICS.shutil.which", side_effect=["/usr/bin/ffprobe", "/usr/bin/ffmpeg"]), patch(
+                "STREAM_DIAGNOSTICS.subprocess.run",
                 side_effect=[
                     CompletedProcess([], 1, stdout="", stderr="Invalid data found"),
                     CompletedProcess([], 1, stdout="", stderr="decode failed"),
